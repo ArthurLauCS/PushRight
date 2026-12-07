@@ -425,7 +425,12 @@ impl Tools {
                 this.common_base = *v;
                 cx.notify();
             }))))
-            .child(btn("compare").primary().text(t.tools.compare).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.run_compare(cx))));
+            .child(btn("compare").primary().text(t.tools.compare).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.run_compare(cx))))
+            // 以左边为目标分支，在 AI 审查页看当前分支已提交的改动
+            .child(btn("compare-ai").icon_size(Icon::Sparkle, px(14.)).text(t.ai.open).tip(t.ai.open_tip).disabled(busy).on_click(cx.listener(|this, _, window, cx| {
+                let scope = engine::ai::scope::Scope { kind: engine::ai::scope::Kind::Branch, target: this.left.read(cx).value(cx), merge_base: this.common_base };
+                let _ = this.repo.update(cx, |r, cx| r.open_ai(Some(scope), window, cx));
+            })));
         let mut out = vec![form.into_any_element()];
         if self.comparison.is_some() {
             out.push(div().flex().flex_col().flex_1().min_h(px(300.)).child(self.compare_detail.clone()).into_any_element());

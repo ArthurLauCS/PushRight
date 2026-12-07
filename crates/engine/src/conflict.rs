@@ -128,8 +128,7 @@ pub fn read(repo: &Repo, path: &str) -> Result<Conflict> {
     // 两边都删了（或留下的那一版被手动删了）时工作区里没有这个文件
     let file = repo.path.join(path);
     let bytes = if (ours_deleted || theirs_deleted) && !file.exists() { Vec::new() } else { std::fs::read(file).map_err(err)? };
-    // 跟 Git 一样只看前 8000 字节有没有 NUL
-    if bytes[..bytes.len().min(8000)].contains(&0) {
+    if crate::looks_binary(&bytes) {
         return Ok(Conflict { binary: true, ours_deleted, theirs_deleted, ..Default::default() });
     }
     // 工作区里是留下的那一边

@@ -721,6 +721,7 @@ pub struct Messages {
     pub no_commits: &'static str,
     pub status: Dict,
     pub vscode: Vscode,
+    pub ai: super::ai::Ai,
 }
 
 pub struct Explanations {

@@ -79,7 +79,7 @@ fn split(patch: &[u8]) -> Raw<'_> {
     raw
 }
 
-fn parse(patch: &[u8]) -> Diff {
+pub(crate) fn parse(patch: &[u8]) -> Diff {
     if patch.len() > MAX_PATCH {
         return Diff { too_large: true, ..Default::default() };
     }
@@ -218,6 +218,19 @@ pub fn between_with(repo: &Repo, left: &str, right: &str, path: &str, old_path: 
     Ok(diff)
 }
 
+/// 某个提交 → 工作区里的文件（已暂存和未暂存的改动一起算）。AI 审查的「工作区」和「已提交 + 工作区」范围用它
+pub fn against_with(repo: &Repo, left: &str, path: &str, old_path: Option<&str>, opts: Options) -> Result<Diff> {
+    crate::ops::safe(left)?;
+    let old = old_path.unwrap_or(path);
+    let flags = opts.flags();
+    let mut args = vec!["--literal-pathspecs", "diff", "-M", "--no-color", "--no-ext-diff", "--no-textconv"];
+    args.extend(flags.iter().map(String::as_str));
+    args.extend([left, "--", old, path]);
+    let mut diff = parse(&repo.git_limited(&args, MAX_PATCH)?);
+    if diff.binary { diff.images = images(repo, Some(left), None, old, path)?; }
+    Ok(diff)
+}
+
 /// 两个内容对象之间的改动（已审阅的快照 → 文件现在的内容）
 pub(crate) fn blobs(repo: &Repo, old: &str, new: &str, opts: Options) -> Result<Diff> {
     let flags = opts.flags();
@@ -283,6 +296,7 @@ pub fn page_with(repo: &Repo, mode: &str, left: &str, right: &str, path: &str, o
         }
         "staged" => args.push("--cached"),
         "unstaged" => {},
+        "against" => { crate::ops::safe(left)?; args.push(left); }
         _ => return Err("PR_INVALID_NAME".into()),
     }
     args.extend(flags.iter().map(String::as_str));

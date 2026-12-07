@@ -7,10 +7,13 @@ use crate::rules::revision_options;
 use crate::theme::{palette, FS_SM, R_MD, R_SM};
 use crate::ui::btn;
 use gpui::prelude::*;
-use gpui::{anchored, canvas, deferred, div, px, Context, Entity, KeyDownEvent, SharedString, Subscription, WeakEntity, Window};
+use gpui::{anchored, canvas, deferred, div, px, Context, Entity, EventEmitter, KeyDownEvent, SharedString, Subscription, WeakEntity, Window};
 use gpui_component::input::{Input, InputEvent, InputState};
 use std::cell::Cell;
 use std::rc::Rc;
+
+/// 从列表里选中或按回车确认了一个版本（AI 审查页换目标分支）
+pub struct Picked(pub String);
 
 pub struct RevisionPicker {
     input: Entity<InputState>,
@@ -22,6 +25,8 @@ pub struct RevisionPicker {
     width: Rc<Cell<f32>>,
     _subs: Vec<Subscription>,
 }
+
+impl EventEmitter<Picked> for RevisionPicker {}
 
 impl RevisionPicker {
     pub fn new(repo: WeakEntity<RepoView>, label: &'static str, value: &str, window: &mut Window, cx: &mut Context<Self>) -> RevisionPicker {
@@ -75,6 +80,12 @@ impl RevisionPicker {
         self.open = false;
         self.active = None;
         cx.notify();
+        self.confirm(cx);
+    }
+
+    fn confirm(&mut self, cx: &mut Context<Self>) {
+        let value = self.value(cx);
+        cx.emit(Picked(value));
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -104,7 +115,10 @@ impl RevisionPicker {
                     return self.pick(name, window, cx);
                 }
                 self.open = false;
+                self.confirm(cx);
             }
+            // 列表收着时按回车：确认输入的版本
+            "enter" => self.confirm(cx),
             _ => return,
         }
         cx.notify();
@@ -122,7 +136,7 @@ impl Render for RevisionPicker {
             .flex_1()
             .min_w(px(200.))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.key(e, window, cx)))
-            .child(div().mb(px(4.)).text_color(p.muted).child(self.label))
+            .when(!self.label.is_empty(), |s| s.child(div().mb(px(4.)).text_color(p.muted).child(self.label)))
             .child(
                 div()
                     .relative()

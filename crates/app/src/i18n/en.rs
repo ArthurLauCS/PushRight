@@ -2,6 +2,7 @@
 use super::{types::*, Explain};
 
 pub static MESSAGES: Messages = Messages {
+    ai: super::ai::EN,
     time_zone: "Time zone",
         system_time_zone: "System time zone",
         time_zone_hint: "Time zone for all repositories, history and blame. Saved for this app; daylight saving time is applied automatically.",

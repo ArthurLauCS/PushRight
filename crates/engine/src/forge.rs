@@ -6,8 +6,10 @@ use crate::diff::Line;
 use crate::{decode, err, git_at, Repo, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -191,12 +193,12 @@ fn guess(host: &str) -> Option<Kind> {
 /// 认不出的自建主机：GitLab 的 /api/v4/version 未登录时回 401 加 JSON；GitHub Enterprise 的 /api/v3/meta 公开可读
 fn probe(web: &str) -> Option<Kind> {
     let json = |body: &str| serde_json::from_str::<Value>(body).ok();
-    if let Ok((code, body)) = curl("GET", &format!("{web}/api/v4/version"), &[], None) {
+    if let Ok((code, body)) = curl("GET", &format!("{web}/api/v4/version"), &[], None, 30, None) {
         if matches!(code, 200 | 401) && json(&body).is_some_and(|v| v.get("message").or(v.get("version")).is_some()) {
             return Some(Kind::GitLab);
         }
     }
-    match curl("GET", &format!("{web}/api/v3/meta"), &[], None) {
+    match curl("GET", &format!("{web}/api/v3/meta"), &[], None, 30, None) {
         Ok((200, body)) if json(&body).is_some_and(|v| v.get("installed_version").is_some()) => Some(Kind::GitHub),
         _ => None,
     }
@@ -277,14 +279,14 @@ pub fn found_tokens(repo: &Repo, f: &Forge) -> Vec<String> {
 fn run(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    crate::no_window(&mut cmd);
     let out = cmd.output().ok().filter(|o| o.status.success())?;
     Some(decode(&out.stdout).trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-/// 发一个请求，返回（状态码, 响应体）。地址、请求头和请求体都写进 curl 从 stdin 读的配置
-fn curl(method: &str, url: &str, headers: &[String], body: Option<&Value>) -> Result<(u16, String)> {
+/// 发一个请求，返回（状态码, 响应体）。地址、请求头和请求体都写进 curl 从 stdin 读的配置，令牌和内容不出现在命令行。
+/// `max_time` 是整个请求最多几秒；给了 `cancel`（AI 审查）就在它置位时杀掉 curl，返回 PR_AI_CANCELLED
+pub(crate) fn curl(method: &str, url: &str, headers: &[String], body: Option<&Value>, max_time: u64, cancel: Option<&AtomicBool>) -> Result<(u16, String)> {
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let mut config = format!("url = {}\nrequest = {}\nheader = \"User-Agent: PushRight\"\n", quote(url), quote(method));
     for h in headers {
@@ -294,13 +296,15 @@ fn curl(method: &str, url: &str, headers: &[String], body: Option<&Value>) -> Re
         config += &format!("header = \"Content-Type: application/json\"\ndata-binary = {}\n", quote(&b.to_string()));
     }
     let mut cmd = Command::new("curl");
-    cmd.args(["--silent", "--show-error", "--connect-timeout", "10", "--max-time", "30", "--config", "-", "--write-out", "\n%{http_code}"]);
+    cmd.args(["--silent", "--show-error", "--connect-timeout", "10", "--max-time", &max_time.to_string(), "--config", "-", "--write-out", "\n%{http_code}"]);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    crate::no_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("PR_FORGE_CURL: {e}"))?;
     let _ = child.stdin.take().unwrap().write_all(config.as_bytes());
-    let out = child.wait_with_output().map_err(err)?;
+    let out = match cancel {
+        Some(flag) => wait_or_cancel(child, flag)?,
+        None => child.wait_with_output().map_err(err)?,
+    };
     if !out.status.success() {
         return Err(format!("PR_FORGE_NETWORK: {}", decode(&out.stderr).trim()));
     }
@@ -309,12 +313,36 @@ fn curl(method: &str, url: &str, headers: &[String], body: Option<&Value>) -> Re
     Ok((code.trim().parse().map_err(err)?, body.to_owned()))
 }
 
+/// 等 curl 跑完，每 100 毫秒看一次 `cancel`；输出边跑边读，回复再大 curl 也不会卡在写管道上
+fn wait_or_cancel(mut child: Child, cancel: &AtomicBool) -> Result<Output> {
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let (stdout, stderr) = (drain(Box::new(child.stdout.take().unwrap())), drain(Box::new(child.stderr.take().unwrap())));
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("PR_AI_CANCELLED".into());
+        }
+        match child.try_wait().map_err(err)? {
+            Some(status) => break status,
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    Ok(Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
+}
+
 fn call(f: &Forge, token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
     let headers = match f.kind {
         Kind::GitHub => vec![format!("Authorization: Bearer {token}"), "Accept: application/vnd.github+json".into(), "X-GitHub-Api-Version: 2022-11-28".into()],
         Kind::GitLab => vec![format!("PRIVATE-TOKEN: {token}")],
     };
-    let (code, text) = curl(method, &format!("{}{path}", f.api), &headers, body.as_ref())?;
+    let (code, text) = curl(method, &format!("{}{path}", f.api), &headers, body.as_ref(), 30, None)?;
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if code == 401 {
         return Err("PR_FORGE_AUTH".into());
