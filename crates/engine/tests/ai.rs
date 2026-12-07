@@ -81,6 +81,52 @@ fn three_scopes_list_the_right_files_and_blocks() {
     assert_eq!(scope::resolve(&repo, &Scope { kind: Kind::Branch, ..Default::default() }).unwrap_err(), "PR_AI_NO_TARGET");
 }
 
+/// 未跟踪的符号链接只列出：不读它指向的文件，中间栏只显示它指向哪里。
+/// 没有建符号链接权限的 Windows（os error 1314，未开开发者模式）上建不出链接，这个测试跳过
+#[test]
+fn untracked_symlink_is_listed_but_not_read() {
+    let (dir, repo) = repo("ai-symlink");
+    // 指向的文件放在 .git 里：不会被当成未跟踪文件列出来
+    let secret = dir.join(".git").join("secret.env");
+    std::fs::write(&secret, "TOKEN=hunter2\n").unwrap();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&secret, dir.join("local.env"));
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&secret, dir.join("local.env"));
+    if let Err(e) = made {
+        eprintln!("skipped: cannot create a symlink here ({e})");
+        return;
+    }
+    let r = scope::resolve(&repo, &Scope::default()).unwrap();
+    let files = scope::files(&repo, &r, true).unwrap();
+    let link = files.iter().find(|f| f.path == "local.env").unwrap();
+    assert!(link.symlink && link.untracked && link.blocks.is_empty());
+    let d = scope::display(&repo, &r, "local.env", None, true, engine::diff::Options::default()).unwrap();
+    let shown: Vec<String> = d.hunks.iter().flat_map(|h| h.lines.iter().map(|l| l.text.clone())).collect();
+    assert_eq!(shown, [secret.to_string_lossy().into_owned()]);
+}
+
+/// 未跟踪的目录链接（Windows 的目录联接不用管理员权限就能建）：git 把里面的文件当未跟踪文件列出来，同样只列出、不读
+#[test]
+fn files_inside_an_untracked_linked_folder_are_not_read() {
+    let (dir, repo) = repo("ai-junction");
+    let outside = dir.join(".git").join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.env"), "TOKEN=hunter2\n").unwrap();
+    let link = dir.join("linkdir");
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(&link).arg(&outside).output().is_ok_and(|o| o.status.success());
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+    assert!(made, "could not create the folder link");
+    let r = scope::resolve(&repo, &Scope::default()).unwrap();
+    let files = scope::files(&repo, &r, true).unwrap();
+    let inside = files.iter().find(|f| f.path.starts_with("linkdir")).expect("git lists the link or the files inside it");
+    assert!(inside.symlink && inside.blocks.is_empty(), "{inside:?}");
+    let d = scope::display(&repo, &r, &inside.path, None, true, engine::diff::Options::default()).unwrap();
+    assert!(d.hunks.iter().flat_map(|h| &h.lines).all(|l| !l.text.contains("hunter2")));
+}
+
 #[test]
 fn renamed_file_and_unborn_head() {
     let dir = init("ai-unborn");

@@ -162,7 +162,8 @@ impl Client {
         cmd.args(["--model", model]);
         cmd.current_dir(&self.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::no_window(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "PR_AI_AGY_MISSING".to_owned() } else { format!("PR_AI_AGY: {e}") })?;
+        // 起不来（没权限、不是可执行文件）和找不到一样，后面的文件不用再试
+        let mut child = cmd.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "PR_AI_AGY_MISSING".to_owned() } else { format!("PR_AI_AGY_START: {e}") })?;
         let (input, payloads) = mpsc::channel::<String>();
         let mut stdin = child.stdin.take().unwrap();
         // 进程被杀后写入失败，线程跟着结束
@@ -277,7 +278,8 @@ impl Client {
             ),
         };
         let url = endpoint(self.cfg.provider, &self.cfg.base_url);
-        let (code, text) = crate::forge::curl("POST", &url, &headers, Some(&body), self.cfg.timeout().as_secs(), Some(cancel))?;
+        let secs = self.cfg.timeout().as_secs();
+        let (code, text) = crate::forge::curl("POST", &url, &headers, Some(&body), secs, Some(cancel)).map_err(|e| curl_error(e, secs))?;
         if !(200..300).contains(&code) {
             return Err(format!("PR_AI_HTTP: {code} {}", clip(&text, 300)));
         }
@@ -290,6 +292,67 @@ impl Client {
             return Err(format!("PR_AI_EMPTY: {}", clip(&text, 200)));
         }
         Ok(out)
+    }
+}
+
+/// curl 出错按退出码分开：等满整个请求时限和 agy 超时一样报 PR_AI_TIMEOUT；解析不了地址、连不上、TLS 握手失败是 PR_AI_OFFLINE；
+/// 连上之后才断的（空回复、连接被重置、HTTP/2 流出错……）只算这一个请求没成，报 PR_AI_HTTP
+fn curl_error(e: String, secs: u64) -> String {
+    let Some(detail) = e.strip_prefix("PR_FORGE_NETWORK: ") else { return e };
+    let code = detail.split_once('(').and_then(|(_, rest)| rest.split_once(')')).and_then(|(c, _)| c.parse::<u32>().ok());
+    match code {
+        Some(28) if detail.contains("Operation timed out") => format!("PR_AI_TIMEOUT: {secs}s"),
+        Some(5 | 6 | 7 | 28 | 35 | 60) | None => format!("PR_AI_OFFLINE: {detail}"),
+        Some(_) => format!("PR_AI_HTTP: {detail}"),
+    }
+}
+
+/// 一个文件的请求出错后，这一轮还往下跑不跑
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    /// 后端本身用不了（找不到或起不来 agy、找不到 curl、没 Key、没填模型、401/403、连不上接口）或点了停止：整轮马上停
+    Stop,
+    /// 只是这个文件没成（超时、400/413 等别的接口错误、agy 这一次出错）：记在文件上，接着分析下一个
+    File,
+    /// 模型回了话，但格式不对或是空的：记在文件上，后端没问题
+    Reply,
+}
+
+/// 按错误码分类；认不出的码当后端用不了
+pub fn failure(e: &str) -> Failure {
+    let (code, detail) = e.split_once(": ").unwrap_or((e, ""));
+    match code {
+        "PR_AI_BAD_REPLY" | "PR_AI_EMPTY" => Failure::Reply,
+        "PR_AI_TIMEOUT" | "PR_AI_AGY" => Failure::File,
+        "PR_AI_HTTP" => match detail.split(' ').next().and_then(|c| c.parse::<u16>().ok()) {
+            Some(401 | 403) => Failure::Stop,
+            _ => Failure::File,
+        },
+        _ => Failure::Stop,
+    }
+}
+
+/// 连着出错几个文件就停整轮
+pub const MAX_FILE_FAILURES: usize = 2;
+
+/// 一轮里连着几个文件只是自己没成：有文件成功或模型回了话就清零
+#[derive(Default)]
+pub struct Failures(usize);
+
+impl Failures {
+    /// 记下一个文件的结果（None 表示成功），返回这一轮要不要停
+    pub fn stop(&mut self, error: Option<&str>) -> bool {
+        match error.map(failure) {
+            None | Some(Failure::Reply) => {
+                self.0 = 0;
+                false
+            }
+            Some(Failure::File) => {
+                self.0 += 1;
+                self.0 >= MAX_FILE_FAILURES
+            }
+            Some(Failure::Stop) => true,
+        }
     }
 }
 
@@ -342,6 +405,39 @@ mod tests {
         assert_eq!(endpoint(Provider::Openai, "https://x.invalid/v1/"), "https://x.invalid/v1/chat/completions");
         assert_eq!(endpoint(Provider::Anthropic, ""), "https://api.anthropic.com/v1/messages");
         assert_eq!(endpoint(Provider::Anthropic, "https://x.invalid/v1"), "https://x.invalid/v1/messages");
+    }
+
+    #[test]
+    fn per_file_errors_continue_until_two_in_a_row() {
+        assert_eq!(failure("PR_AI_TIMEOUT: 300s"), Failure::File);
+        assert_eq!(failure("PR_AI_AGY: quota"), Failure::File);
+        assert_eq!(failure("PR_AI_HTTP: 400 bad request"), Failure::File);
+        assert_eq!(failure("PR_AI_HTTP: 413 too large"), Failure::File);
+        assert_eq!(failure("PR_AI_HTTP: <html>"), Failure::File);
+        for stop in ["PR_AI_AGY_MISSING", "PR_AI_AGY_START: access denied", "PR_AI_NO_KEY", "PR_AI_NO_MODEL", "PR_AI_HTTP: 401 nope", "PR_AI_HTTP: 403 nope", "PR_AI_OFFLINE: curl: (6) Could not resolve host", "PR_FORGE_CURL: not found", "PR_AI_CANCELLED"] {
+            assert_eq!(failure(stop), Failure::Stop, "{stop}");
+        }
+        assert_eq!(failure("PR_AI_BAD_REPLY: x"), Failure::Reply);
+        // curl 的错误：等满时限算超时，连不上停整轮，连上之后断了只算这个文件
+        let curl = |detail: &str| curl_error(format!("PR_FORGE_NETWORK: {detail}"), 300);
+        assert_eq!(curl("curl: (28) Operation timed out after 300004 milliseconds with 0 bytes received"), "PR_AI_TIMEOUT: 300s");
+        for offline in ["curl: (7) Failed to connect to x port 443", "curl: (6) Could not resolve host: x", "curl: (28) Failed to connect to x port 443 after 10002 ms: Timeout was reached", "curl: (35) schannel: failed", ""] {
+            assert_eq!(failure(&curl(offline)), Failure::Stop, "{offline}");
+        }
+        for dropped in ["curl: (56) Recv failure: Connection was reset", "curl: (52) Empty reply from server", "curl: (92) HTTP/2 stream 1 was not closed cleanly"] {
+            assert_eq!(failure(&curl(dropped)), Failure::File, "{dropped}");
+        }
+        assert_eq!(curl_error("PR_FORGE_CURL: x".into(), 300), "PR_FORGE_CURL: x");
+
+        let mut f = Failures::default();
+        assert!(!f.stop(Some("PR_AI_TIMEOUT: 300s")));
+        // 中间成功一个就重新数
+        assert!(!f.stop(None));
+        assert!(!f.stop(Some("PR_AI_HTTP: 413 x")));
+        assert!(!f.stop(Some("PR_AI_BAD_REPLY: x")));
+        assert!(!f.stop(Some("PR_AI_AGY: quota")));
+        assert!(f.stop(Some("PR_AI_TIMEOUT: 300s")));
+        assert!(Failures::default().stop(Some("PR_AI_NO_KEY")));
     }
 
     #[test]

@@ -6,6 +6,8 @@ pub struct Ai {
     pub nav: &'static str,
     pub open: &'static str,
     pub open_tip: &'static str,
+    /// 版本比较右边不是当前分支时，停用的「AI 审查」按钮的悬停说明
+    pub open_off_head: &'static str,
     /// 三种审查范围：名字和悬停说明
     pub scopes: [&'static str; 3],
     pub scope_tips: [&'static str; 3],
@@ -43,15 +45,22 @@ pub struct Ai {
     pub loading: &'static str,
     pub binary: &'static str,
     pub too_large: &'static str,
+    pub symlink: &'static str,
     pub no_blocks: &'static str,
     pub analyzing: &'static str,
     pub queued: fn(usize) -> String,
+    /// 连着几个文件出错、整轮停下的提示；一轮跑完有几个文件出错的提示
+    pub stopped_after: fn(usize, &str) -> String,
+    /// 仓库规范摘要没取到，这一轮不带规范
+    pub conventions_failed: fn(&str) -> String,
+    pub failed_files: fn(usize) -> String,
     /// 文件树里的状态
     pub state_new: &'static str,
     pub state_running: &'static str,
     pub state_queued: &'static str,
     pub state_recheck: &'static str,
     pub state_skip: &'static str,
+    pub state_failed: &'static str,
     pub state_partial: fn(usize, usize) -> String,
     /// 风险等级：高、中、需留意契约、低；文件树里用短的
     pub levels: [&'static str; 4],
@@ -108,6 +117,7 @@ pub const ZH: Ai = Ai {
     nav: "AI 审查",
     open: "AI 审查",
     open_tip: "在「AI 审查」页逐块解释这些改动",
+    open_off_head: "右边不是当前分支：AI 审查只看当前分支相对左边的改动。把右边换成 HEAD 或当前分支后再用。",
     scopes: ["工作区", "分支已提交", "已提交 + 工作区"],
     scope_tips: [
         "HEAD 到当前工作区的全部未提交改动（已暂存和未暂存一起）",
@@ -147,14 +157,19 @@ pub const ZH: Ai = Ai {
     loading: "正在读取改动…",
     binary: "二进制文件，不分析。",
     too_large: "文件太大，不分析。",
+    symlink: "未跟踪的符号链接：只列出，不读取它指向的文件，也不发给 AI。",
     no_blocks: "没有能分析的改动（比如只改了文件权限）。",
     analyzing: "分析中…",
     queued: |n| if n == 0 { "排队中，下一个就是它".into() } else { format!("排队中，前面还有 {n} 个文件") },
+    stopped_after: |n, e| format!("连续 {n} 个文件出错，已停下：{e}"),
+    conventions_failed: |e| format!("没取到仓库规范摘要（{e}），这一轮不带规范分析。"),
+    failed_files: |n| format!("{n} 个文件没分析成，文件树里标为「出错」。点开看原因，可以单独重试。"),
     state_new: "未分析",
     state_running: "分析中",
     state_queued: "排队",
     state_recheck: "需复核",
     state_skip: "不分析",
+    state_failed: "出错",
     state_partial: |done, all| format!("已分析 {done}/{all} 块"),
     levels: ["高风险", "中风险", "需留意契约", "低风险"],
     levels_short: ["高", "中", "契约", "低"],
@@ -212,6 +227,8 @@ pub const ZH: Ai = Ai {
         ("PR_AI_NO_TARGET", "先选一个目标分支"),
         ("PR_AI_NO_HEAD", "当前分支还没有提交"),
         ("PR_AI_NO_MERGE_BASE", "当前分支和目标分支没有共同祖先；取消「从共同祖先比较」再试"),
+        ("PR_AI_AGY_START", "agy 启动不了"),
+        ("PR_AI_OFFLINE", "连不上 AI 接口，检查网络和「AI 设置」里的接口地址"),
         ("PR_AI_AGY_MISSING", "找不到 agy：先安装 Antigravity CLI 并登录一次，或在「AI 设置」里填 agy.exe 的完整路径"),
         ("PR_AI_AGY", "agy 出错"),
         ("PR_AI_TIMEOUT", "请求超时，可在「AI 设置」里调大超时"),
@@ -228,6 +245,7 @@ pub const EN: Ai = Ai {
     nav: "AI review",
     open: "AI review",
     open_tip: "Explain these changes block by block on the AI review page",
+    open_off_head: "The right side is not the current branch. AI review covers the current branch's changes against the left side; set the right side to HEAD or the current branch first.",
     scopes: ["Working tree", "Branch commits", "Commits + working tree"],
     scope_tips: [
         "Every uncommitted change from HEAD to the working tree (staged and unstaged together)",
@@ -267,14 +285,19 @@ pub const EN: Ai = Ai {
     loading: "Reading changes…",
     binary: "Binary file, not analyzed.",
     too_large: "File too large, not analyzed.",
+    symlink: "Untracked symbolic link: listed only. Its target is not read or sent to the AI.",
     no_blocks: "Nothing to analyze (for example only the file mode changed).",
     analyzing: "Analyzing…",
     queued: |n| if n == 0 { "Queued, next up".into() } else { format!("Queued, {n} files ahead") },
+    stopped_after: |n, e| format!("Stopped after {n} files in a row failed: {e}"),
+    conventions_failed: |e| format!("Could not get the repository conventions summary ({e}); this run goes without it."),
+    failed_files: |n| if n == 1 { "1 file could not be analyzed. It is marked Failed in the file tree; open it to see why and retry.".into() } else { format!("{n} files could not be analyzed. They are marked Failed in the file tree; open one to see why and retry it.") },
     state_new: "To do",
     state_running: "Running",
     state_queued: "Queued",
     state_recheck: "Re-check",
     state_skip: "Skipped",
+    state_failed: "Failed",
     state_partial: |done, all| format!("{done}/{all} blocks analyzed"),
     levels: ["High risk", "Medium risk", "Contract", "Low risk"],
     levels_short: ["High", "Med", "Contract", "Low"],
@@ -332,6 +355,8 @@ pub const EN: Ai = Ai {
         ("PR_AI_NO_TARGET", "Pick a target branch first"),
         ("PR_AI_NO_HEAD", "The current branch has no commits yet"),
         ("PR_AI_NO_MERGE_BASE", "The current and target branches share no ancestor; turn off \"From common ancestor\""),
+        ("PR_AI_AGY_START", "agy could not start"),
+        ("PR_AI_OFFLINE", "Could not reach the AI API; check the network and the API address in AI settings"),
         ("PR_AI_AGY_MISSING", "agy was not found: install the Antigravity CLI and sign in once, or set the full path to agy.exe in AI settings"),
         ("PR_AI_AGY", "agy failed"),
         ("PR_AI_TIMEOUT", "The request timed out; raise the timeout in AI settings"),
@@ -354,7 +379,7 @@ mod tests {
     fn ai_error_codes_are_translated_in_both_languages() {
         let codes = |d: Dict| d.iter().map(|(code, _)| *code).collect::<Vec<_>>();
         assert_eq!(codes(ZH.errors), codes(EN.errors));
-        for code in ["PR_AI_AGY", "PR_AI_AGY_MISSING", "PR_AI_BAD_REPLY", "PR_AI_CANCELLED", "PR_AI_EMPTY", "PR_AI_HTTP", "PR_AI_NO_HEAD", "PR_AI_NO_KEY", "PR_AI_NO_MERGE_BASE", "PR_AI_NO_MODEL", "PR_AI_NO_TARGET", "PR_AI_TIMEOUT"] {
+        for code in ["PR_AI_AGY", "PR_AI_AGY_MISSING", "PR_AI_AGY_START", "PR_AI_OFFLINE", "PR_AI_BAD_REPLY", "PR_AI_CANCELLED", "PR_AI_EMPTY", "PR_AI_HTTP", "PR_AI_NO_HEAD", "PR_AI_NO_KEY", "PR_AI_NO_MERGE_BASE", "PR_AI_NO_MODEL", "PR_AI_NO_TARGET", "PR_AI_TIMEOUT"] {
             assert!(lookup(ZH.errors, code).is_some(), "{code}");
         }
     }

@@ -15,7 +15,7 @@ use crate::store as prefs_store;
 use crate::theme::{alpha, palette, select_bar, Palette, DISPLAY, FS_MD, FS_SM, LH_BODY, MONO, PROSE};
 use crate::time::fmt_time;
 use crate::ui::{btn, sep};
-use engine::ai::backend::{Client, Config, Provider};
+use engine::ai::backend::{failure, Client, Config, Failure, Failures, Provider, MAX_FILE_FAILURES};
 use engine::ai::prompt::{self, FileInput, Lang, Memory};
 use engine::ai::scope::{self, Block, Kind, Resolved, Scope, ScopeFile};
 use engine::ai::store::{CachedBlock, Conventions, Entry, EntryFile, MarkStatus, Store};
@@ -65,11 +65,6 @@ fn ai(cx: &App) -> &'static Ai {
     &t(cx).ai
 }
 
-/// 后端本身出了问题（找不到 agy、没 Key、连不上……）：后面的文件不用再试
-fn fatal(e: &str) -> bool {
-    !e.starts_with("PR_AI_BAD_REPLY") && !e.starts_with("PR_AI_EMPTY")
-}
-
 fn risk_color(p: &Palette, r: Option<Risk>) -> Hsla {
     match r {
         Some(Risk::High) => p.red,
@@ -113,6 +108,8 @@ struct FileItem {
     status: char,
     untracked: bool,
     state: FileState,
+    /// 这一页上次分析它出错了（点「停止」打断的不算）：文件树里标「出错」，悬停看原因
+    error: Option<String>,
 }
 
 /// 一个文件这次在本页分析的结果
@@ -127,6 +124,13 @@ struct Outcome {
     missing: usize,
     error: Option<String>,
     at: i64,
+}
+
+impl Outcome {
+    /// 出错原因；点「停止」打断的不算出错
+    fn failure(&self) -> Option<&str> {
+        self.error.as_deref().filter(|e| *e != "PR_AI_CANCELLED")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -146,6 +150,8 @@ struct Run {
     forced: HashSet<String>,
     done: usize,
     total: usize,
+    /// 出错的文件数（点「停止」打断的不算）
+    failed: usize,
     phase: Phase,
     cancel: Arc<AtomicBool>,
     /// 开始时的范围两端：跑的过程中范围变了（提交、切分支），全量历史和要点就不记
@@ -166,6 +172,8 @@ impl Drop for Run {
 /// 后台分析一个文件要的东西
 struct Job {
     file: ScopeFile,
+    /// 文件记忆按范围类型分开记
+    kind: Kind,
     force: bool,
     lang: Lang,
     background: String,
@@ -181,13 +189,13 @@ fn work(j: Job) -> Outcome {
     let (misses, memory) = {
         let mut s = j.store.lock().unwrap();
         let misses: Vec<Block> = j.file.blocks.iter().filter(|b| j.force || s.hit(&b.fingerprint).is_none()).cloned().collect();
-        let memory = if misses.is_empty() { None } else { s.memory(&j.file.path, &j.file.blocks) };
+        let memory = if misses.is_empty() { None } else { s.memory(j.kind, &j.file.path, &j.file.blocks) };
         (misses, memory)
     };
     o.reused = j.file.blocks.len() - misses.len();
     if misses.is_empty() {
         let mut s = j.store.lock().unwrap();
-        s.remember(&j.file.path, &j.file.blocks, None);
+        s.remember(j.kind, &j.file.path, &j.file.blocks, None);
         let _ = s.save();
         return o;
     }
@@ -214,7 +222,7 @@ fn work(j: Job) -> Outcome {
             }
             // 有块没回：记忆留着上一版，补分析那几块时模型还看得到上次的结论
             if o.missing == 0 {
-                s.remember(&j.file.path, &j.file.blocks, Some(r.previous));
+                s.remember(j.kind, &j.file.path, &j.file.blocks, Some(r.previous));
             }
             let _ = s.save();
         }
@@ -642,6 +650,7 @@ impl AiReview {
         let (store, lang, root) = (self.store.clone(), lang(cx), self.session.repo.path.clone());
         let background = store.lock().unwrap().data.background.clone();
         let entry = Entry { at: now(), whole, scope: self.scope.clone(), left: r.left.clone(), right: r.right.clone(), background: background.clone(), ..Default::default() };
+        let kind = self.scope.kind;
         let total = queue.len();
         let task = cx.spawn({
             let (client, cancel) = (client.clone(), cancel.clone());
@@ -652,21 +661,28 @@ impl AiReview {
                     async move { conventions(root, store, client, cancel, lang) }
                 });
                 let conv = conv.await;
+                // 单个文件超时、400/413、agy 这一次出错只记在它身上；连着两个文件这样，或后端本身用不了，整轮才停。
+                // 规范摘要没取到也算一次：后端卡住时不用再白等两个文件
+                let mut failures = Failures::default();
                 let conventions_text = match conv {
                     Ok(text) => text,
-                    Err(e) if fatal(&e) => {
+                    Err(e) if failure(&e) == Failure::Stop => {
                         let _ = this.update(cx, |this, cx| this.finish(Some(e), cx));
                         return;
                     }
-                    Err(_) => String::new(),
+                    Err(e) => {
+                        failures.stop(Some(&e));
+                        let _ = this.update(cx, |this, cx| this.message = (ai(cx).conventions_failed)(&error_text(cx, &e)));
+                        String::new()
+                    }
                 };
                 loop {
                     let Ok(next) = this.update(cx, |this, cx| this.next_job(cx)) else { return };
                     let Some((file, force)) = next else { break };
-                    let job = Job { file, force, lang, background: background.clone(), conventions: conventions_text.clone(), store: store.clone(), client: client.clone(), cancel: cancel.clone() };
+                    let job = Job { file, kind, force, lang, background: background.clone(), conventions: conventions_text.clone(), store: store.clone(), client: client.clone(), cancel: cancel.clone() };
                     let outcome = cx.background_spawn(async move { work(job) }).await;
-                    let stop = outcome.error.as_deref().is_some_and(fatal);
                     let err = outcome.error.clone();
+                    let stop = failures.stop(err.as_deref());
                     let Ok(()) = this.update(cx, |this, cx| this.finished_file(outcome, cx)) else { return };
                     if stop {
                         let _ = this.update(cx, |this, cx| this.finish(err, cx));
@@ -699,7 +715,7 @@ impl AiReview {
                 let _ = this.update(cx, |this, cx| this.finish(None, cx));
             }
         });
-        self.run = Some(Run { queue, current: None, whole, forced, done: 0, total, phase: Phase::Conventions, cancel, resolved: r, entry, top: None, _task: task });
+        self.run = Some(Run { queue, current: None, whole, forced, done: 0, total, failed: 0, phase: Phase::Conventions, cancel, resolved: r, entry, top: None, _task: task });
         cx.notify();
     }
 
@@ -731,6 +747,9 @@ impl AiReview {
         run.current = None;
         run.done += 1;
         let (path, blocks) = (o.path.clone(), o.blocks.clone());
+        if o.failure().is_some() {
+            run.failed += 1;
+        }
         if o.error.is_none() {
             if run.whole {
                 run.entry.files.push(EntryFile { path: path.clone(), blocks });
@@ -770,9 +789,13 @@ impl AiReview {
         }));
         let cancelled = run.cancel.load(Ordering::Relaxed);
         if let Some(e) = &error {
-            self.message = error_text(cx, e);
+            // 连着两个文件没成才停的，说清楚为什么停；后端用不了的直接报原因
+            let text = error_text(cx, e);
+            self.message = if failure(e) == Failure::File { (ai(cx).stopped_after)(MAX_FILE_FAILURES, &text) } else { text };
         } else if cancelled {
             self.message = error_text(cx, "PR_AI_CANCELLED");
+        } else if run.failed > 0 {
+            self.message = (ai(cx).failed_files)(run.failed);
         }
         if run.whole {
             let mut entry = std::mem::take(&mut run.entry);
@@ -797,7 +820,10 @@ impl AiReview {
         let pending = std::mem::take(&mut run.queue);
         if error.is_none() && !cancelled && !pending.is_empty() {
             let forced = pending.iter().filter(|p| run.forced.contains(*p)).cloned().collect();
+            // 开新一轮会清掉提示：这一轮「几个文件没成」的提示留着
+            let message = std::mem::take(&mut self.message);
             self.start(pending, false, forced, cx);
+            self.message = message;
         }
         cx.notify();
     }
@@ -987,6 +1013,8 @@ impl AiReview {
         };
         let (mark, label, tip): (gpui::Div, String, String) = match f.state.clone() {
             FileState::Skip => (dot(p.muted, true), a.state_skip.into(), String::new()),
+            // 强制重审没成的文件也标出来：旧评注还在，但这次没更新上
+            FileState::New | FileState::Partial(..) | FileState::Done(_) | FileState::Recheck if f.error.is_some() => (dot(p.red, true), a.state_failed.into(), f.error.as_deref().map(|e| error_text(cx, e)).unwrap_or_default()),
             FileState::New => (dot(p.muted, true), a.state_new.into(), String::new()),
             FileState::Partial(d, n) => (dot(p.muted, true), a.state_new.into(), (a.state_partial)(d, n)),
             FileState::Running => (dot(p.text, false), a.state_running.into(), String::new()),
@@ -1023,7 +1051,7 @@ impl AiReview {
         let query = self.filter.read(cx).value().trim().to_lowercase();
         let files: Vec<FileItem> = {
             let s = self.store.lock().unwrap();
-            self.files.iter().filter(|f| query.is_empty() || f.path.to_lowercase().contains(&query)).map(|f| FileItem { path: f.path.clone(), status: f.status, untracked: f.untracked, state: self.state(f, &s) }).collect()
+            self.files.iter().filter(|f| query.is_empty() || f.path.to_lowercase().contains(&query)).map(|f| FileItem { path: f.path.clone(), status: f.status, untracked: f.untracked, state: self.state(f, &s), error: self.outcomes.get(&f.path).and_then(|o| o.failure()).map(str::to_owned) }).collect()
         };
         let me = cx.entity().downgrade();
         let fold = move |open: bool, cx: &mut App| {
@@ -1212,7 +1240,7 @@ impl AiReview {
         out.push(head.into_any_element());
         match state {
             FileState::Skip => {
-                let text = if f.binary { a.binary } else if f.too_large { a.too_large } else { a.no_blocks };
+                let text = if f.symlink { a.symlink } else if f.binary { a.binary } else if f.too_large { a.too_large } else { a.no_blocks };
                 out.push(line(text.into(), p.muted));
                 return out;
             }
@@ -1227,7 +1255,7 @@ impl AiReview {
             FileState::New => {
                 let (p1, busy) = (path.clone(), self.run.is_some());
                 // 分析过、后来又改了：说清楚旧评注为什么不见了，再分析会带着上次的结论
-                let seen = self.store.lock().unwrap().data.files.contains_key(&path);
+                let seen = self.store.lock().unwrap().file_memory(self.scope.kind, &path).is_some();
                 out.push(line(if seen { a.changed } else { a.not_analyzed }.into(), p.muted));
                 out.push(
                     div()
@@ -1263,14 +1291,14 @@ impl AiReview {
                     out.push(line((a.missing)(o.missing), p.orange));
                 }
             }
-        } else if let Some(m) = self.store.lock().unwrap().data.files.get(&path).filter(|_| matches!(state, FileState::Done(_) | FileState::Recheck)) {
-            out.push(status_row((a.analyzed_at)(&fmt_time(cx, m.at))).children(toggle.take()).into_any_element());
+        } else if let Some(at) = self.store.lock().unwrap().file_memory(self.scope.kind, &path).map(|m| m.at).filter(|_| matches!(state, FileState::Done(_) | FileState::Recheck)) {
+            out.push(status_row((a.analyzed_at)(&fmt_time(cx, at))).children(toggle.take()).into_any_element());
         }
         if let Some(toggle) = toggle.filter(|_| state == FileState::New) {
             out.push(div().px(px(12.)).pt(px(8.)).child(toggle).into_any_element());
         }
         // 上次的风险这次修了没有
-        let previous = self.store.lock().unwrap().data.files.get(&path).map(|m| m.previous.clone()).unwrap_or_default();
+        let previous = self.store.lock().unwrap().file_memory(self.scope.kind, &path).map(|m| m.previous.clone()).unwrap_or_default();
         if !previous.is_empty() && matches!(state, FileState::Done(_) | FileState::Recheck | FileState::Partial(..)) {
             let mut box_ = div().flex().flex_col().gap(px(4.)).px(px(12.)).pb(px(8.)).child(div().text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(a.previous));
             for f in previous {

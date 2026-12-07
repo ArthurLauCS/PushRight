@@ -4,7 +4,7 @@
 
 use super::sha1;
 use crate::detail::parse_name_status;
-use crate::diff::{self, Diff, Options};
+use crate::diff::{self, Diff, Hunk, Line, Options};
 use crate::{decode, Repo, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ const MAX_SCOPE_PATCH: usize = 32 << 20;
 const MAX_NEW_FILE: u64 = 256 << 10;
 const MAX_NEW_LINES: usize = 3000;
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     /// HEAD → 工作区：已暂存和未暂存的改动一起
@@ -148,7 +148,18 @@ pub struct ScopeFile {
     pub binary: bool,
     /// 太大，只列出不分析
     pub too_large: bool,
+    /// 未跟踪的符号链接，或链接目录里的文件：只列出，不读它指向的内容，也不发给 AI
+    pub symlink: bool,
     pub blocks: Vec<Block>,
+}
+
+/// 路径本身或它经过的某一级目录是链接（Windows 的目录联接也算：git 会把联接目录里的文件当未跟踪文件列出来）
+fn is_symlink(repo: &Repo, path: &str) -> bool {
+    let mut at = repo.path.clone();
+    path.split('/').filter(|part| !part.is_empty()).any(|part| {
+        at.push(part);
+        at.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+    })
 }
 
 fn empty_tree(repo: &Repo) -> Result<String> {
@@ -278,9 +289,13 @@ fn blocks_of(path: &str, d: &Diff) -> Vec<Block> {
     d.hunks.iter().map(|h| Block::new(path, h.header.clone(), h.lines.iter().map(|l| format!("{}{}", l.kind, l.text)).collect())).collect()
 }
 
-/// 未跟踪的新文件：整个文件是一个新增块
+/// 未跟踪的新文件：整个文件是一个新增块；符号链接只列出（它可能指到仓库外的密钥文件）
 fn new_file(repo: &Repo, path: &str) -> ScopeFile {
     let mut f = ScopeFile { status: '?', path: path.to_owned(), untracked: true, ..Default::default() };
+    if is_symlink(repo, path) {
+        f.symlink = true;
+        return f;
+    }
     let mut bytes = Vec::new();
     let read = std::fs::File::open(repo.path.join(path)).and_then(|file| file.take(MAX_NEW_FILE + 1).read_to_end(&mut bytes));
     if read.is_err() || bytes.len() as u64 > MAX_NEW_FILE {
@@ -328,7 +343,7 @@ pub fn files(repo: &Repo, r: &Resolved, untracked: bool) -> Result<Vec<ScopeFile
             None => display(repo, r, &c.path, c.old_path.as_deref(), false, Options { context: Some(3), ignore_ws: false })?,
         };
         let blocks = if d.binary || d.too_large { Vec::new() } else { blocks_of(&c.path, &d) };
-        out.push(ScopeFile { status: c.status, path: c.path, old_path: c.old_path, untracked: false, binary: d.binary, too_large: d.too_large, blocks });
+        out.push(ScopeFile { status: c.status, path: c.path, old_path: c.old_path, binary: d.binary, too_large: d.too_large, blocks, ..Default::default() });
     }
     if untracked && r.right.is_none() {
         let listed = repo.git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
@@ -340,6 +355,9 @@ pub fn files(repo: &Repo, r: &Resolved, untracked: bool) -> Result<Vec<ScopeFile
 
 /// 中间栏显示用的 diff，跟着界面的上下文行数、忽略空白
 pub fn display(repo: &Repo, r: &Resolved, path: &str, old_path: Option<&str>, untracked: bool, opts: Options) -> Result<Diff> {
+    if untracked && is_symlink(repo, path) {
+        return Ok(link_diff(repo, path));
+    }
     if untracked {
         return diff::worktree_with(repo, path, false, true, opts);
     }
@@ -347,6 +365,13 @@ pub fn display(repo: &Repo, r: &Resolved, path: &str, old_path: Option<&str>, un
         Some(right) => diff::between_with(repo, &r.left, right, path, old_path, opts),
         None => diff::against_with(repo, &r.left, path, old_path, opts),
     }
+}
+
+/// 未跟踪的符号链接只显示它指向哪里（`git add` 后 Git 存的也是这一行），不打开指向的文件；链接目录里的文件什么都不显示
+fn link_diff(repo: &Repo, path: &str) -> Diff {
+    let Ok(target) = std::fs::read_link(repo.path.join(path)) else { return Diff::default() };
+    let line = Line { kind: '+', text: target.to_string_lossy().into_owned(), old_no: None, new_no: Some(1) };
+    Diff { hunks: vec![Hunk { header: "@@ -0,0 +1 @@".into(), lines: vec![line] }], ..Default::default() }
 }
 
 /// 大文件的只读分页预览
