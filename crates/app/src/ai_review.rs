@@ -18,7 +18,7 @@ use crate::ui::{btn, sep};
 use engine::ai::backend::{failure, Client, Config, Failure, Failures, Provider, MAX_FILE_FAILURES};
 use engine::ai::prompt::{self, FileInput, Lang, Memory};
 use engine::ai::scope::{self, Block, Kind, Resolved, Scope, ScopeFile};
-use engine::ai::store::{CachedBlock, Conventions, Entry, EntryFile, MarkStatus, Store};
+use engine::ai::store::{self, CachedBlock, Conventions, Entry, EntryFile, MarkStatus, Store};
 use engine::ai::{export, now, Analysis, Risk, TopItem};
 use gpui::prelude::*;
 use gpui::{div, px, relative, uniform_list, AnyElement, AnyView, App, Context, Entity, FontWeight, Hsla, ScrollHandle, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window};
@@ -172,8 +172,8 @@ impl Drop for Run {
 /// 后台分析一个文件要的东西
 struct Job {
     file: ScopeFile,
-    /// 文件记忆按范围类型分开记
-    kind: Kind,
+    /// 文件记忆记在哪一格（`store::slot`）
+    slot: String,
     force: bool,
     lang: Lang,
     background: String,
@@ -189,13 +189,13 @@ fn work(j: Job) -> Outcome {
     let (misses, memory) = {
         let mut s = j.store.lock().unwrap();
         let misses: Vec<Block> = j.file.blocks.iter().filter(|b| j.force || s.hit(&b.fingerprint).is_none()).cloned().collect();
-        let memory = if misses.is_empty() { None } else { s.memory(j.kind, &j.file.path, &j.file.blocks) };
+        let memory = if misses.is_empty() { None } else { s.memory(&j.slot, &j.file.path, &j.file.blocks) };
         (misses, memory)
     };
     o.reused = j.file.blocks.len() - misses.len();
     if misses.is_empty() {
         let mut s = j.store.lock().unwrap();
-        s.remember(j.kind, &j.file.path, &j.file.blocks, None);
+        s.remember(&j.slot, &j.file.path, &j.file.blocks, None);
         let _ = s.save();
         return o;
     }
@@ -222,7 +222,7 @@ fn work(j: Job) -> Outcome {
             }
             // 有块没回：记忆留着上一版，补分析那几块时模型还看得到上次的结论
             if o.missing == 0 {
-                s.remember(j.kind, &j.file.path, &j.file.blocks, Some(r.previous));
+                s.remember(&j.slot, &j.file.path, &j.file.blocks, Some(r.previous));
             }
             let _ = s.save();
         }
@@ -264,6 +264,8 @@ pub struct AiReview {
     session: Arc<Session>,
     repo: WeakEntity<RepoView>,
     store: Arc<Mutex<Store>>,
+    /// 这个页签是哪个工作树（`store::worktree_id`）：同一仓库的工作树共用一份存储，带工作区的范围的文件记忆按它分开
+    worktree: String,
     scope: Scope,
     target: Entity<RevisionPicker>,
     resolved: Option<Resolved>,
@@ -305,6 +307,7 @@ pub struct AiReview {
 impl AiReview {
     pub fn new(session: Arc<Session>, repo: WeakEntity<RepoView>, scope: Option<Scope>, window: &mut Window, cx: &mut Context<Self>) -> AiReview {
         let store = Store::for_repo(&prefs_store::dir().join("ai-review"), &session.repo);
+        let worktree = store::worktree_id(&session.repo);
         let mut scope = Scope::default().jump(scope.unwrap_or_default());
         if scope.target.is_empty() {
             scope.target = store.lock().unwrap().data.target.clone();
@@ -344,6 +347,7 @@ impl AiReview {
             session,
             repo,
             store,
+            worktree,
             scope,
             target,
             resolved: None,
@@ -395,6 +399,11 @@ impl AiReview {
 
     fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
         self.change_scope(Scope { kind, ..self.scope.clone() }, cx);
+    }
+
+    /// 当前范围、当前工作树的文件记忆在哪一格
+    fn slot(&self) -> String {
+        store::slot(self.scope.kind, &self.worktree)
     }
 
     fn set_target(&mut self, value: String, cx: &mut Context<Self>) {
@@ -483,8 +492,7 @@ impl AiReview {
     fn load_top(&mut self) {
         self.top_error.clear();
         let Some(r) = self.resolved.clone() else { return self.top.clear() };
-        let s = self.store.lock().unwrap();
-        self.top = s.data.history.iter().rev().find(|e| e.whole && e.scope.kind == self.scope.kind && e.left == r.left && e.right == r.right).map(|e| e.top.clone()).unwrap_or_default();
+        self.top = self.store.lock().unwrap().top(&self.slot(), &r.left, r.right.as_deref());
     }
 
     fn file(&self, path: &str) -> Option<&ScopeFile> {
@@ -649,8 +657,8 @@ impl AiReview {
         let cancel = Arc::new(AtomicBool::new(false));
         let (store, lang, root) = (self.store.clone(), lang(cx), self.session.repo.path.clone());
         let background = store.lock().unwrap().data.background.clone();
-        let entry = Entry { at: now(), whole, scope: self.scope.clone(), left: r.left.clone(), right: r.right.clone(), background: background.clone(), ..Default::default() };
-        let kind = self.scope.kind;
+        let slot = self.slot();
+        let entry = Entry { at: now(), whole, scope: self.scope.clone(), slot: slot.clone(), left: r.left.clone(), right: r.right.clone(), background: background.clone(), ..Default::default() };
         let total = queue.len();
         let task = cx.spawn({
             let (client, cancel) = (client.clone(), cancel.clone());
@@ -679,7 +687,7 @@ impl AiReview {
                 loop {
                     let Ok(next) = this.update(cx, |this, cx| this.next_job(cx)) else { return };
                     let Some((file, force)) = next else { break };
-                    let job = Job { file, kind, force, lang, background: background.clone(), conventions: conventions_text.clone(), store: store.clone(), client: client.clone(), cancel: cancel.clone() };
+                    let job = Job { file, slot: slot.clone(), force, lang, background: background.clone(), conventions: conventions_text.clone(), store: store.clone(), client: client.clone(), cancel: cancel.clone() };
                     let outcome = cx.background_spawn(async move { work(job) }).await;
                     let err = outcome.error.clone();
                     let stop = failures.stop(err.as_deref());
@@ -1255,7 +1263,7 @@ impl AiReview {
             FileState::New => {
                 let (p1, busy) = (path.clone(), self.run.is_some());
                 // 分析过、后来又改了：说清楚旧评注为什么不见了，再分析会带着上次的结论
-                let seen = self.store.lock().unwrap().file_memory(self.scope.kind, &path).is_some();
+                let seen = self.store.lock().unwrap().file_memory(&self.slot(), &path).is_some();
                 out.push(line(if seen { a.changed } else { a.not_analyzed }.into(), p.muted));
                 out.push(
                     div()
@@ -1291,14 +1299,14 @@ impl AiReview {
                     out.push(line((a.missing)(o.missing), p.orange));
                 }
             }
-        } else if let Some(at) = self.store.lock().unwrap().file_memory(self.scope.kind, &path).map(|m| m.at).filter(|_| matches!(state, FileState::Done(_) | FileState::Recheck)) {
+        } else if let Some(at) = self.store.lock().unwrap().file_memory(&self.slot(), &path).map(|m| m.at).filter(|_| matches!(state, FileState::Done(_) | FileState::Recheck)) {
             out.push(status_row((a.analyzed_at)(&fmt_time(cx, at))).children(toggle.take()).into_any_element());
         }
         if let Some(toggle) = toggle.filter(|_| state == FileState::New) {
             out.push(div().px(px(12.)).pt(px(8.)).child(toggle).into_any_element());
         }
         // 上次的风险这次修了没有
-        let previous = self.store.lock().unwrap().file_memory(self.scope.kind, &path).map(|m| m.previous.clone()).unwrap_or_default();
+        let previous = self.store.lock().unwrap().file_memory(&self.slot(), &path).map(|m| m.previous.clone()).unwrap_or_default();
         if !previous.is_empty() && matches!(state, FileState::Done(_) | FileState::Recheck | FileState::Partial(..)) {
             let mut box_ = div().flex().flex_col().gap(px(4.)).px(px(12.)).pb(px(8.)).child(div().text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(a.previous));
             for f in previous {

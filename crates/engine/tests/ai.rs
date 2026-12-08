@@ -4,7 +4,7 @@ use common::{git, init};
 use engine::ai::backend::{Client, Config};
 use engine::ai::prompt::Lang;
 use engine::ai::scope::{self, Kind, Scope};
-use engine::ai::store::{MarkStatus, Store};
+use engine::ai::store::{slot, worktree_id, MarkStatus, Store};
 use engine::ai::{export, Analysis};
 use engine::Repo;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -279,6 +279,37 @@ fn two_tabs_on_one_repo_keep_each_others_results() {
     assert!(reopened.data.blocks.contains_key(&x.fingerprint), "the first tab's analysis was overwritten");
     assert!(reopened.data.blocks.contains_key(&y.fingerprint));
     assert_eq!(reopened.mark(&x.fingerprint).note, "看看 x");
+}
+
+/// 主工作区和关联工作树：块缓存共用一份；「工作区」范围的文件记忆各记各的，主工作区的结论不当成关联工作树的上次评注
+#[test]
+fn linked_worktree_shares_the_cache_but_not_worktree_memory() {
+    let (dir, main) = repo("ai-worktrees");
+    let linked_dir = dir.with_extension("linked");
+    let _ = std::fs::remove_dir_all(&linked_dir);
+    git(&dir, 8, &["worktree", "add", "-q", "-b", "other", linked_dir.to_str().unwrap(), "main"]);
+    let linked = Repo::open(&linked_dir).unwrap();
+    let stores = dir.with_extension("stores");
+    let (a, b) = (Store::for_repo(&stores, &main), Store::for_repo(&stores, &linked));
+    assert!(Arc::ptr_eq(&a, &b), "both worktrees should open the repo's one store");
+    let (m, l) = (worktree_id(&main), worktree_id(&linked));
+    assert_ne!(m, l);
+    assert_eq!(worktree_id(&Repo::open(&dir).unwrap()), m);
+
+    let x = scope::Block::new("f.rs", "@@ -1 +1 @@".into(), vec!["+x".into()]);
+    {
+        let mut s = a.lock().unwrap();
+        s.put("f.rs", &x, Analysis { title: "x".into(), ..Default::default() });
+        s.remember(&slot(Kind::Worktree, &m), "f.rs", std::slice::from_ref(&x), None);
+        s.remember(&slot(Kind::Branch, &m), "f.rs", std::slice::from_ref(&x), None);
+    }
+    let s = b.lock().unwrap();
+    assert!(s.analysis(&x.fingerprint).is_some());
+    assert!(s.file_memory(&slot(Kind::Worktree, &l), "f.rs").is_none(), "main checkout's worktree memory leaked into the linked worktree");
+    assert!(s.file_memory(&slot(Kind::Branch, &l), "f.rs").is_some());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&linked_dir);
+    let _ = std::fs::remove_dir_all(&stores);
 }
 
 /// 跳转进 AI 审查页：默认从共同祖先比较；从本地更改跳过来只换范围类型，目标分支和勾选保持页面上的

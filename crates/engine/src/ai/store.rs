@@ -1,7 +1,7 @@
 //! 每个仓库一份 AI 审查数据（应用数据目录里的一个 JSON，不碰工作区）：
 //! - 块级缓存：指纹 → 评注和块的原文。同一块在哪种审查范围下出现都直接复用，界面语言不进指纹
-//! - 文件记忆：按「范围类型 + 路径」记每个文件上次分析时的块指纹和「上次风险修了没有」，下次只改了几块时带给模型做增量更新；
-//!   工作区那次的结论不带进分支对比，反过来也一样
+//! - 文件记忆：按「格子 + 路径」记每个文件上次分析时的块指纹和「上次风险修了没有」，下次只改了几块时带给模型做增量更新。
+//!   格子见 `slot`：工作区那次的结论不带进分支对比，一个工作树的结论也不带进另一个工作树
 //! - 人工标记：每块「已审核 / 需 AI 复核」和一句批注
 //! - 仓库规范摘要：规范文件的哈希变了就重新提炼
 //! - 审查历史：最近 30 次；超过 14 天没用到、也没有历史或记忆引用的块自动清掉
@@ -77,6 +77,8 @@ pub struct Entry {
     /// 全量分析（否则是单文件）
     pub whole: bool,
     pub scope: Scope,
+    /// 分析时文件记忆那一格（`slot`）：全局要点只给同一格看，另一个工作树停在同一个提交上时不拿这边的要点
+    pub slot: String,
     pub left: String,
     pub right: Option<String>,
     pub files: Vec<EntryFile>,
@@ -92,8 +94,9 @@ pub struct Entry {
 #[serde(default)]
 pub struct Data {
     pub blocks: HashMap<String, CachedBlock>,
-    /// 范围类型 → 路径 → 文件记忆。旧版按路径记的 `files` 读的时候直接丢掉
-    pub memory: HashMap<Kind, HashMap<String, FileMemory>>,
+    /// 格子（`slot`）→ 路径 → 文件记忆。旧版按路径记的 `files` 读的时候直接丢掉；
+    /// 上一版带工作区的两种范围不分工作树（键是 `worktree` / `branchWorktree`），查不到，30 天后清掉
+    pub memory: HashMap<String, HashMap<String, FileMemory>>,
     pub marks: HashMap<String, Mark>,
     pub conventions: Option<Conventions>,
     /// 最新的在最后
@@ -108,11 +111,33 @@ pub struct Store {
     pub data: Data,
 }
 
+/// 文件记忆记在哪一格。分支已提交只看提交，各工作树共用一格；工作区和「已提交 + 工作区」带着未提交的改动，
+/// 每个工作树（`worktree_id`）各记各的：两个工作树改了同一个文件，不把另一边的结论当成上次评注
+pub fn slot(kind: Kind, worktree: &str) -> String {
+    match kind {
+        Kind::Branch => "branch".to_owned(),
+        Kind::Worktree => format!("worktree@{worktree}"),
+        Kind::BranchWorktree => format!("branchWorktree@{worktree}"),
+    }
+}
+
+/// 工作树按自己的 Git 目录区分（主工作区是 .git，关联工作树是 .git/worktrees/<名字>），`git worktree move` 之后不变
+pub fn worktree_id(repo: &Repo) -> String {
+    dir_key(repo.git_dirs().0)
+}
+
+/// 按 Git 目录取的短名。关联工作树报的共用目录是 `.git/worktrees/<名字>/../..`，不换成真实路径就和主工作区的 `.git` 对不上；
+/// 去掉 canonicalize 加的 `\\?\`，主工作区的名字和换成真实路径之前一样
+fn dir_key(dir: String) -> String {
+    let real = std::fs::canonicalize(&dir).map(|p| p.display().to_string()).unwrap_or(dir);
+    let real = real.strip_prefix(r"\\?\").unwrap_or(&real);
+    sha1(real.to_lowercase().replace('\\', "/").as_bytes())[..16].to_owned()
+}
+
 impl Store {
     /// `dir` 里这个仓库的那份：按共用的 Git 目录取名，同一仓库的各个工作树共用
     pub fn for_repo(dir: &Path, repo: &Repo) -> Arc<Mutex<Store>> {
-        let common = repo.git_dirs().1.to_lowercase().replace('\\', "/");
-        Store::shared(dir.join(format!("{}.json", &sha1(common.as_bytes())[..16])))
+        Store::shared(dir.join(format!("{}.json", dir_key(repo.git_dirs().1))))
     }
 
     /// 同一个文件在进程里只开一份：同一仓库开在几个页签（主工作区和关联工作树）时拿到同一个，保存时不会拿旧数据盖掉别的页签的结果
@@ -195,14 +220,14 @@ impl Store {
         self.data.marks.insert(fingerprint.to_owned(), Mark { status, note });
     }
 
-    /// 这种范围下这个文件上次分析时记下的
-    pub fn file_memory(&self, kind: Kind, path: &str) -> Option<&FileMemory> {
-        self.data.memory.get(&kind)?.get(path)
+    /// 这一格里这个文件上次分析时记下的
+    pub fn file_memory(&self, slot: &str, path: &str) -> Option<&FileMemory> {
+        self.data.memory.get(slot)?.get(path)
     }
 
-    /// 文件的增量记忆：同一种范围下上次分析过、这次不在了（被改掉）的块的结论，加上上次那些块上「需 AI 复核」的批注
-    pub fn memory(&self, kind: Kind, path: &str, current: &[Block]) -> Option<super::prompt::Memory> {
-        let m = self.file_memory(kind, path)?;
+    /// 文件的增量记忆：同一格里上次分析过、这次不在了（被改掉）的块的结论，加上上次那些块上「需 AI 复核」的批注
+    pub fn memory(&self, slot: &str, path: &str, current: &[Block]) -> Option<super::prompt::Memory> {
+        let m = self.file_memory(slot, path)?;
         let now_set: HashSet<&String> = current.iter().map(|b| &b.fingerprint).collect();
         let mut out = super::prompt::Memory::default();
         for fp in &m.blocks {
@@ -219,15 +244,20 @@ impl Store {
     }
 
     /// 记下文件这次的块。`previous` 为 None（全部命中缓存、没发请求）时留着上次的风险回访，否则换成这次的
-    pub fn remember(&mut self, kind: Kind, path: &str, blocks: &[Block], previous: Option<Vec<Followup>>) {
-        let keep = previous.unwrap_or_else(|| self.file_memory(kind, path).map(|m| m.previous.clone()).unwrap_or_default());
-        self.data.memory.entry(kind).or_default().insert(path.to_owned(), FileMemory { at: now(), blocks: blocks.iter().map(|b| b.fingerprint.clone()).collect(), previous: keep });
+    pub fn remember(&mut self, slot: &str, path: &str, blocks: &[Block], previous: Option<Vec<Followup>>) {
+        let keep = previous.unwrap_or_else(|| self.file_memory(slot, path).map(|m| m.previous.clone()).unwrap_or_default());
+        self.data.memory.entry(slot.to_owned()).or_default().insert(path.to_owned(), FileMemory { at: now(), blocks: blocks.iter().map(|b| b.fingerprint.clone()).collect(), previous: keep });
     }
 
     /// 「看上次评注」：历史里这个文件最近一次块和现在不一样的记录（块完全相同的那些就是现在这份评注，跳过）
     pub fn last_for(&self, path: &str, current: &[Block]) -> Option<(&Entry, &EntryFile)> {
         let now_set: HashSet<&String> = current.iter().map(|b| &b.fingerprint).collect();
         self.data.history.iter().rev().find_map(|e| e.files.iter().find(|f| f.path == path && f.blocks.iter().collect::<HashSet<_>>() != now_set).map(|f| (e, f)))
+    }
+
+    /// 这一格、这两端最近一次全量分析的要点
+    pub fn top(&self, slot: &str, left: &str, right: Option<&str>) -> Vec<TopItem> {
+        self.data.history.iter().rev().find(|e| e.whole && e.slot == slot && e.left == left && e.right.as_deref() == right).map(|e| e.top.clone()).unwrap_or_default()
     }
 
     /// 一次快照里四档风险各有几块
@@ -265,16 +295,23 @@ mod tests {
         let titled = |t: &str| Analysis { title: t.into(), ..Default::default() };
         s.put("f.rs", &a, titled("A"));
         s.put("f.rs", &b, titled("B"));
-        s.remember(Kind::Worktree, "f.rs", &[a.clone(), b.clone()], None);
+        let main = slot(Kind::Worktree, "main");
+        s.remember(&main, "f.rs", &[a.clone(), b.clone()], None);
         s.set_mark(&a.fingerprint, MarkStatus::Recheck, "look again".into());
         // 这次 a 没变，b 改成了 c
-        let m = s.memory(Kind::Worktree, "f.rs", &[a.clone(), c.clone()]).unwrap();
+        let m = s.memory(&main, "f.rs", &[a.clone(), c.clone()]).unwrap();
         assert_eq!(m.blocks.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["B"]);
         assert_eq!(m.notes, ["A — look again"]);
-        assert!(s.memory(Kind::Worktree, "other.rs", &[]).is_none());
+        assert!(s.memory(&main, "other.rs", &[]).is_none());
         // 换一种范围：工作区那次的结论和批注都不带过去
-        assert!(s.memory(Kind::Branch, "f.rs", &[a.clone(), c.clone()]).is_none());
-        assert!(s.file_memory(Kind::BranchWorktree, "f.rs").is_none());
+        assert!(s.memory(&slot(Kind::Branch, "main"), "f.rs", &[a.clone(), c.clone()]).is_none());
+        assert!(s.file_memory(&slot(Kind::BranchWorktree, "main"), "f.rs").is_none());
+        // 换一个工作树：同一个文件、同一种范围也不带过去，缓存的块照样命中
+        assert!(s.memory(&slot(Kind::Worktree, "linked"), "f.rs", &[a.clone(), c.clone()]).is_none());
+        assert!(s.hit(&b.fingerprint).is_some());
+        // 分支已提交不看工作区，各工作树共用一格
+        assert_eq!(slot(Kind::Branch, "main"), slot(Kind::Branch, "linked"));
+        assert_ne!(slot(Kind::BranchWorktree, "main"), slot(Kind::BranchWorktree, "linked"));
 
         // 历史：先分析 a+b，后分析 a+c。现在是 a+c 时「上次」是 a+b 那条；文件改回 a+b 时「上次」是最近的 a+c
         let entry = |at: i64, blocks: &[&Block]| Entry { at, files: vec![EntryFile { path: "f.rs".into(), blocks: blocks.iter().map(|b| b.fingerprint.clone()).collect() }], ..Default::default() };
@@ -289,22 +326,47 @@ mod tests {
     }
 
     #[test]
-    fn memory_by_kind_survives_save_and_old_files_field_is_dropped() {
+    fn top_points_stay_with_their_worktree() {
+        let mut s = Store::open(std::env::temp_dir().join("pushright-ai-test-none.json"));
+        let item = |t: &str| vec![TopItem { path: "f.rs".into(), text: t.into(), ..Default::default() }];
+        // 两个工作树停在同一个提交 c1 上：主工作区做过一次全量分析
+        let whole = |slot: String, right: Option<&str>, t: &str| Entry { whole: true, slot, left: "c1".into(), right: right.map(Into::into), top: item(t), ..Default::default() };
+        s.record(whole(slot(Kind::Worktree, "main"), None, "main worktree"));
+        s.record(whole(slot(Kind::Branch, "main"), Some("c2"), "branch"));
+        assert_eq!(s.top(&slot(Kind::Worktree, "main"), "c1", None), item("main worktree"));
+        assert!(s.top(&slot(Kind::Worktree, "linked"), "c1", None).is_empty());
+        assert!(s.top(&slot(Kind::BranchWorktree, "main"), "c1", None).is_empty());
+        // 分支已提交只看提交，哪个工作树都一样
+        assert_eq!(s.top(&slot(Kind::Branch, "linked"), "c1", Some("c2")), item("branch"));
+        assert!(s.top(&slot(Kind::Branch, "linked"), "c1", Some("c3")).is_empty());
+    }
+
+    #[test]
+    fn memory_by_slot_survives_save_and_old_layouts_still_load() {
         let dir = std::env::temp_dir().join(format!("pushright-ai-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("repo.json");
-        // 旧版的文件记忆按路径记在 files 里：读进来丢掉记忆，缓存的块还在，文件不当损坏处理
+        // 最早一版按路径记在 files 里：读进来丢掉记忆，缓存的块还在，文件不当损坏处理
         std::fs::write(&path, r#"{"blocks":{"fp":{"path":"f.rs","used":1}},"files":{"f.rs":{"at":1,"blocks":["fp"]}}}"#).unwrap();
         let mut s = Store::open(path.clone());
         assert!(s.data.blocks.contains_key("fp"));
         assert!(s.data.memory.is_empty());
         let a = block("f.rs", "a");
-        s.remember(Kind::BranchWorktree, "f.rs", std::slice::from_ref(&a), None);
+        let wt = slot(Kind::BranchWorktree, "wt1");
+        s.remember(&wt, "f.rs", std::slice::from_ref(&a), None);
         s.save().unwrap();
         let back = Store::open(path.clone());
-        assert_eq!(back.file_memory(Kind::BranchWorktree, "f.rs").map(|m| m.blocks.clone()), Some(vec![a.fingerprint.clone()]));
-        assert!(back.file_memory(Kind::Worktree, "f.rs").is_none());
+        assert_eq!(back.file_memory(&wt, "f.rs").map(|m| m.blocks.clone()), Some(vec![a.fingerprint.clone()]));
+        assert!(back.file_memory(&slot(Kind::Worktree, "wt1"), "f.rs").is_none());
+        assert!(back.file_memory(&slot(Kind::BranchWorktree, "wt2"), "f.rs").is_none());
+        assert!(!path.with_extension("bad").exists());
+
+        // 上一版按范围类型记、不分工作树：分支已提交的记忆照用，带工作区的两种分不清是哪个工作树，查不到
+        std::fs::write(&path, r#"{"blocks":{"fp":{"path":"f.rs","used":1}},"memory":{"branch":{"f.rs":{"at":1,"blocks":["fp"]}},"worktree":{"f.rs":{"at":1,"blocks":["fp"]}}}}"#).unwrap();
+        let s = Store::open(path.clone());
+        assert_eq!(s.file_memory(&slot(Kind::Branch, "wt1"), "f.rs").map(|m| m.blocks.clone()), Some(vec!["fp".to_owned()]));
+        assert!(s.file_memory(&slot(Kind::Worktree, "wt1"), "f.rs").is_none());
         assert!(!path.with_extension("bad").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
