@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod conflict;
 pub mod detail;
 pub mod diff;
@@ -116,9 +117,20 @@ fn git_command(dir: &Path) -> Command {
     // 应用被强行结束时也不会留下锁文件；扩展监听 .git 的变化，改写索引还会让它反复刷新
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    no_window(&mut cmd);
     cmd
+}
+
+/// 后台起的命令行程序不弹黑窗口
+pub(crate) fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    let _ = cmd;
+}
+
+/// 和 Git 判断二进制的规则一样：只看前 8000 字节里有没有 NUL，后面夹着一个 NUL 的源码仍算文本
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8000)].contains(&0)
 }
 
 /// 在任意目录跑 git（其他工作树不在 `Repo::path` 下）。

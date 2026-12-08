@@ -1,5 +1,6 @@
 //! 界面文案：中英两份，切换语言时整体换掉。只翻译应用自己的错误码，Git 输出和仓库内容原样显示。
 
+pub mod ai;
 mod types;
 pub mod en;
 pub mod zh;
@@ -90,10 +91,10 @@ pub fn explain(cx: &App) -> &'static Explanations {
     cx.global::<I18n>().explain
 }
 
-/// 应用自己的错误码（`PR_…: 细节`）换成当前语言的说明，其余原样返回
+/// 应用自己的错误码（`PR_…: 细节`）换成当前语言的说明，其余原样返回。AI 审查的码在 `ai.errors`
 pub fn error_text(cx: &App, error: &str) -> String {
     let (code, detail) = error.split_once(": ").map_or((error, None), |(c, d)| (c, Some(d)));
-    match lookup(t(cx).errors, code) {
+    match lookup(t(cx).errors, code).or_else(|| lookup(t(cx).ai.errors, code)) {
         Some(text) => detail.map_or_else(|| text.to_owned(), |d| format!("{text}: {d}")),
         None => error.to_owned(),
     }

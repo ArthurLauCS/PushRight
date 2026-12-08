@@ -1,6 +1,7 @@
 //! 一个仓库页签：顶栏（撤销、获取、拉取、推送，当前分支，贮藏、新建分支、日志、设置、帮助）、
 //! 侧栏、提交图 / 本地更改 / 工作树 / 仓库工具，以及所有写操作的确认、执行、撤销和刷新。
 
+use crate::ai_review::AiReview;
 use crate::app::PushRight;
 use crate::commit_search::CommitSearch;
 use crate::detail::{DetailView, Source};
@@ -43,6 +44,7 @@ pub enum View {
     Worktrees,
     Tools,
     Requests,
+    Ai,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -93,6 +95,7 @@ pub struct RepoView {
     search: Entity<CommitSearch>,
     tools: Option<Entity<Tools>>,
     requests: Option<Entity<Requests>>,
+    ai: Option<Entity<AiReview>>,
 
     /// 提交图只显示这些引用可达的提交，空表示全部；以 ^ 开头的是「相比」的基准。按仓库路径记住
     pub scope: Vec<String>,
@@ -273,6 +276,7 @@ impl RepoView {
             search,
             tools: None,
             requests: None,
+            ai: None,
             scope,
             auto_ff_skipped: Vec::new(),
             count,
@@ -508,6 +512,10 @@ impl RepoView {
                 if this.view == View::Worktrees && (!background || !this.overview_all) {
                     this.load_overview(cx);
                 }
+                // 文件变了、切了分支：AI 审查页重读范围里的改动（读到之前旧内容留着）
+                if let (View::Ai, Some(ai)) = (this.view, this.ai.clone()) {
+                    ai.update(cx, |a, cx| a.reload(cx));
+                }
                 if !this.started {
                     return None;
                 }
@@ -679,7 +687,24 @@ impl RepoView {
         if view == View::Worktrees {
             self.load_overview(cx);
         }
+        if view == View::Ai {
+            return self.open_ai(None, window, cx);
+        }
         self.view = view;
+        cx.notify();
+    }
+
+    /// 打开「AI 审查」页；给了范围（从本地更改、版本比较跳过来）就换成它
+    pub fn open_ai(&mut self, scope: Option<engine::ai::scope::Scope>, window: &mut Window, cx: &mut Context<Self>) {
+        match (&self.ai, scope) {
+            (Some(ai), Some(scope)) => ai.update(cx, |a, cx| a.set_scope(scope, window, cx)),
+            (Some(ai), None) => ai.update(cx, |a, cx| a.reload(cx)),
+            (None, scope) => {
+                let (session, me) = (self.session.clone(), cx.entity().downgrade());
+                self.ai = Some(cx.new(|cx| AiReview::new(session, me, scope, window, cx)));
+            }
+        }
+        self.view = View::Ai;
         cx.notify();
     }
 
@@ -2209,6 +2234,7 @@ impl Render for RepoView {
             View::Worktrees => worktrees::render(self, cx).into_any_element(),
             View::Tools => self.tools.clone().map_or_else(|| div().into_any_element(), |t| t.into_any_element()),
             View::Requests => self.requests.clone().map_or_else(|| div().into_any_element(), |r| r.into_any_element()),
+            View::Ai => self.ai.clone().map_or_else(|| div().into_any_element(), |a| a.into_any_element()),
         };
         div()
             .flex()

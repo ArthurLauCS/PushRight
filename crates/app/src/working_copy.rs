@@ -1108,7 +1108,17 @@ impl Render for WorkingCopy {
                 .justify_between()
                 .gap(px(8.))
                 .child(div().min_w_0().text_size(FS_SM).text_color(p.muted).child(Checkbox::new("amend").checked(amend).label(t.amend).on_click(cx.listener(|this, v: &bool, window, cx| this.toggle_amend(*v, window, cx)))))
-                .child(btn("commit").primary().text(t.commit).disabled(!can).tip(t.commit).on_click(cx.listener(|this, _, window, cx| this.commit(window, cx)))),
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(btn("ai-review").small().icon_size(Icon::Sparkle, px(14.)).text(t.ai.open).tip(t.ai.open_tip).on_click(cx.listener(|this, _, window, cx| {
+                            let scope = engine::ai::scope::Scope { kind: engine::ai::scope::Kind::Worktree, ..Default::default() };
+                            let _ = this.repo.update(cx, |r, cx| r.open_ai(Some(scope), window, cx));
+                        })))
+                        .child(btn("commit").primary().text(t.commit).disabled(!can).tip(t.commit).on_click(cx.listener(|this, _, window, cx| this.commit(window, cx)))),
+                ),
         );
         let title = div()
             .flex()

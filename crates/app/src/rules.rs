@@ -38,6 +38,15 @@ pub fn short(name: &str) -> &str {
     ["refs/heads/", "refs/tags/", "refs/remotes/"].iter().find_map(|p| name.strip_prefix(p)).unwrap_or(name)
 }
 
+/// 版本选择器里填的是不是当前分支：HEAD / @、当前分支的短名或全名、HEAD 所在提交的号（至少 7 位）
+pub fn is_head(refs: &Refs, value: &str) -> bool {
+    let v = value.trim();
+    let id = v.to_ascii_lowercase();
+    matches!(v, "HEAD" | "@")
+        || refs.head.as_deref().is_some_and(|h| v == h || v == short(h))
+        || (id.len() >= 7 && id.chars().all(|c| c.is_ascii_hexdigit()) && refs.head_id.as_deref().is_some_and(|h| h.starts_with(&id)))
+}
+
 /// 版本选择器的分组：当前分支和上游、常用主干、本地分支、远程分支、标签、其他；组内本地优先、按名字排
 pub const REVISION_GROUPS: [&str; 6] = ["current", "common", "branches", "remotes", "tags", "other"];
 
@@ -131,6 +140,20 @@ mod tests {
         let shape: Vec<_> = groups.iter().map(|(g, l)| (*g, l.iter().map(|o| o.label.as_str()).collect::<Vec<_>>())).collect();
         assert_eq!(shape, [("current", vec!["feat", "origin/feat"]), ("common", vec!["main", "origin/main"]), ("branches", vec!["zeta"]), ("tags", vec!["v1"])]);
         assert_eq!(revision_options(&refs, "ZET").len(), 1);
+    }
+
+    #[test]
+    fn compare_right_side_is_head() {
+        let refs = Refs { head: Some("refs/heads/feat".into()), head_id: Some("0123456789abcdef".into()), ahead_behind: None, in_progress: None, revert_disabled: false, refs: Vec::new() };
+        for yes in ["HEAD", "@", "feat", " feat ", "refs/heads/feat", "0123456", "0123456789ABCDEF"] {
+            assert!(is_head(&refs, yes), "{yes}");
+        }
+        for no in ["", "main", "origin/feat", "HEAD~1", "012345", "0123457", "feature"] {
+            assert!(!is_head(&refs, no), "{no}");
+        }
+        // 游离 HEAD：只认 HEAD 和它的提交号
+        let detached = Refs { head: None, ..refs };
+        assert!(is_head(&detached, "HEAD") && is_head(&detached, "0123456") && !is_head(&detached, "feat"));
     }
 
     #[test]

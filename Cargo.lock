@@ -1461,6 +1461,7 @@ dependencies = [
  "criterion",
  "encoding_rs",
  "gix",
+ "regex",
  "serde",
  "serde_json",
 ]
@@ -5803,7 +5804,7 @@ checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
 
 [[package]]
 name = "pushright"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "engine",

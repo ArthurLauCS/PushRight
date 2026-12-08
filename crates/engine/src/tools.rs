@@ -18,9 +18,14 @@ pub struct Comparison {
 pub fn compare(repo: &Repo, left: &str, right: &str, common_base: bool) -> Result<Comparison> {
     let mut left = revision(repo, left)?;
     let right = revision(repo, right)?;
-    if common_base { left = decode(&repo.git(&["merge-base", &left, &right])?).trim().to_owned(); }
+    if common_base { left = merge_base(repo, &left, &right)?; }
     let out = repo.git(&["diff", "--name-status", "-z", "-M", &left, &right, "--"])?;
     Ok(Comparison { left, right, files: parse_name_status(&decode(&out)) })
+}
+
+/// 两个提交的共同祖先
+pub(crate) fn merge_base(repo: &Repo, left: &str, right: &str) -> Result<String> {
+    Ok(decode(&repo.git(&["merge-base", left, right])?).trim().to_owned())
 }
 
 #[derive(Serialize, Clone)]

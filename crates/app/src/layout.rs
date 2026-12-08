@@ -24,11 +24,14 @@ pub struct Layout {
     pub date: f32,
     /// 拉取 / 合并请求页左侧列表宽度
     pub requests: f32,
+    /// AI 审查页左侧文件树、右侧 AI 审查栏的宽度
+    pub ai_files: f32,
+    pub ai_panel: f32,
 }
 
 impl Default for Layout {
     fn default() -> Layout {
-        Layout { sidebar: 264., detail: 320., changes: 400., files: 340., author: 150., date: 136., requests: 440. }
+        Layout { sidebar: 264., detail: 320., changes: 400., files: 340., author: 150., date: 136., requests: 440., ai_files: 260., ai_panel: 400. }
     }
 }
 
@@ -90,6 +93,8 @@ pub enum Key {
     Author,
     Date,
     Requests,
+    AiFiles,
+    AiPanel,
 }
 
 fn slot(l: &mut Layout, key: Key) -> &mut f32 {
@@ -101,6 +106,8 @@ fn slot(l: &mut Layout, key: Key) -> &mut f32 {
         Key::Author => &mut l.author,
         Key::Date => &mut l.date,
         Key::Requests => &mut l.requests,
+        Key::AiFiles => &mut l.ai_files,
+        Key::AiPanel => &mut l.ai_panel,
     }
 }
 

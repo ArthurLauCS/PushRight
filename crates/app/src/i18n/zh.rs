@@ -2,6 +2,7 @@
 use super::{types::*, Explain};
 
 pub static MESSAGES: Messages = Messages {
+    ai: super::ai::ZH,
     time_zone: "时区",
         system_time_zone: "跟随系统时区",
         time_zone_hint: "所有仓库、历史和 Blame 的显示时区。保存在当前应用中，自动适用夏令时。",

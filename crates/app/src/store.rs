@@ -13,10 +13,14 @@ pub struct Store {
 
 impl Global for Store {}
 
+/// 应用数据目录 %APPDATA%\PushRight（AI 审查的缓存也在这下面）
+pub fn dir() -> PathBuf {
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("PushRight")
+}
+
 impl Store {
     pub fn load() -> Store {
-        let dir = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("PushRight");
-        let path = dir.join("settings.json");
+        let path = dir().join("settings.json");
         // 损坏的偏好不应阻止打开应用，当作空的
         let values = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Store { path, values }

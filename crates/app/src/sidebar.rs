@@ -1,4 +1,4 @@
-//! 仓库页左侧：四个页面的入口、引用筛选框、本地分支 / 远程分支 / 标签 / 贮藏 / 工作树。
+//! 仓库页左侧：各页面的入口、引用筛选框、本地分支 / 远程分支 / 标签 / 贮藏 / 工作树。
 
 use crate::i18n::t;
 use crate::icons::{icon, Icon};
@@ -123,6 +123,7 @@ pub fn render(this: &mut RepoView, _window: &mut Window, cx: &mut Context<RepoVi
         .gap(px(2.))
         .p(px(8.))
         .child(nav_button("nav-changes", Icon::Changes, t.changes, view == View::Changes, (changes > 0).then_some((changes, false)), &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Changes, window, cx))))
+        .child(nav_button("nav-ai", Icon::Sparkle, t.ai.nav, view == View::Ai, None, &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Ai, window, cx))))
         .child(nav_button("nav-history", Icon::History, t.history, view == View::History, None, &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::History, window, cx))))
         .child(nav_button("nav-worktrees", Icon::Folders, t.worktrees_nav, view == View::Worktrees, (worktrees > 1).then_some((worktrees, true)), &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Worktrees, window, cx))))
         .child(nav_button("nav-requests", Icon::Request, t.requests.nav, view == View::Requests, None, &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Requests, window, cx))))
