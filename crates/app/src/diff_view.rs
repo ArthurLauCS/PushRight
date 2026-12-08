@@ -7,9 +7,10 @@ use crate::i18n::{error_text, t};
 use crate::icons::{icon, Icon};
 use crate::layout;
 use crate::store;
-use crate::theme::{alpha, palette, Palette, FS_MD, FS_SM, LH_BODY, MONO, PROSE, R_MD};
+use crate::theme::{alpha, palette, Palette, FS_MD, FS_SM, LH_BODY, MONO, PROSE, R_MD, R_SM};
 use crate::time::fmt_time;
 use crate::ui::{btn, label, sep, Btn};
+use engine::ai::scope::LineRange;
 use engine::diff::{Diff, Line, Options};
 use engine::forge::{spot, Note, Spot};
 use gpui::prelude::*;
@@ -290,6 +291,53 @@ pub type Apply = Rc<dyn Fn(usize, String, Vec<usize>, &mut Window, &mut App)>;
 /// 对选中的行发评论：起止两行
 pub type Comment = Rc<dyn Fn(Spot, Spot, &mut Window, &mut App)>;
 
+/// AI 审查里点中的一块：在 diff 上框出它的起止行，右上角标块号，框里可以再点亮几行
+#[derive(Clone, Default)]
+pub struct Frame {
+    /// 块在旧文件、新文件里的行号范围（`Block::span`）
+    pub old: Option<LineRange>,
+    pub new: Option<LineRange>,
+    pub label: String,
+    /// 逐点拆解里点中的细项指向的行号范围：按新文件行号找，框里一行都对不上时按旧文件行号找删除行
+    pub focus: Vec<LineRange>,
+}
+
+fn in_range(r: Option<LineRange>, n: Option<u32>) -> bool {
+    matches!((r, n), (Some((lo, hi)), Some(n)) if lo <= n && n <= hi)
+}
+
+/// 一个显示项里的代码行（区块，行）：单栏一行，并排左右各一行（上下文行两边是同一行）
+fn item_lines(item: &Item) -> Vec<(usize, usize)> {
+    match *item {
+        Item::Line(h, i) => vec![(h, i)],
+        Item::Split(h, l, r) => [l, r.filter(|&r| Some(r) != l)].into_iter().flatten().map(|i| (h, i)).collect(),
+        Item::Hunk(_) | Item::Note(_) => Vec::new(),
+    }
+}
+
+/// 框住的显示项起止下标，和框里点亮的行（区块，行）
+type Placed = (Option<(usize, usize)>, HashSet<(usize, usize)>);
+
+/// 按行号找出框住的显示项（中间夹着的区块标题、评论一起框住）和框里点亮的行
+fn place_frame(items: &[Item], d: Option<&Diff>, frame: Option<&Frame>) -> Placed {
+    let (Some(f), Some(d)) = (frame, d) else { return (None, HashSet::new()) };
+    let line = |&(h, i): &(usize, usize)| &d.hunks[h].lines[i];
+    let inside = |l: &Line| match l.kind {
+        '+' => in_range(f.new, l.new_no),
+        '-' => in_range(f.old, l.old_no),
+        _ => in_range(f.old, l.old_no) || in_range(f.new, l.new_no),
+    };
+    let hits: Vec<usize> = (0..items.len()).filter(|&ix| item_lines(&items[ix]).iter().any(|l| inside(line(l)))).collect();
+    let (Some(&first), Some(&last)) = (hits.first(), hits.last()) else { return (None, HashSet::new()) };
+    let focused = |n: Option<u32>| f.focus.iter().any(|&r| in_range(Some(r), n));
+    let framed: Vec<(usize, usize)> = items[first..=last].iter().flat_map(item_lines).collect();
+    let mut lit: HashSet<(usize, usize)> = framed.iter().copied().filter(|l| line(l).kind != '-' && focused(line(l).new_no)).collect();
+    if lit.is_empty() {
+        lit = framed.iter().copied().filter(|l| line(l).kind == '-' && focused(line(l).old_no)).collect();
+    }
+    (Some((first, last)), lit)
+}
+
 pub struct DiffView {
     source: Option<Arc<Diff>>,
     page: Option<Arc<Diff>>,
@@ -322,6 +370,11 @@ pub struct DiffView {
     pub zen: Option<Rc<AnyWeakView>>,
     /// 审阅后又改过的文件：工具栏左边切换「审阅后的改动 / 全部改动」。值是现在是否只看审阅后的改动和切换回调，在 `set` 之前给
     pub since: Option<(bool, Rc<dyn Fn(bool, &mut App)>)>,
+    /// AI 审查框出的块，换文件时清掉
+    frame: Option<Frame>,
+    /// 框住的显示项起止下标，和框里点亮的行（区块，行）；内容、显示方式或框一变就按行号重算
+    framed: Option<(usize, usize)>,
+    lit: HashSet<(usize, usize)>,
     _colors: Option<Task<()>>,
     /// 上一次布局时的宽度，算并排分隔条的位置
     width: Rc<std::cell::Cell<f32>>,
@@ -362,6 +415,9 @@ impl DiffView {
             picking: None,
             zen: None,
             since: None,
+            frame: None,
+            framed: None,
+            lit: HashSet::new(),
             _colors: None,
             width: Rc::new(std::cell::Cell::new(800.)),
             text_sel: None,
@@ -376,6 +432,9 @@ impl DiffView {
     /// 换内容。`keep` 为 true 时（只换了显示参数）不重置滚动位置
     pub fn set(&mut self, diff: Option<Diff>, path: &str, mode: Mode, pager: Option<Pager>, on_apply: Option<Apply>, on_discard: Option<Apply>, cx: &mut Context<Self>) {
         let same_file = self.path == path;
+        if !same_file {
+            self.frame = None;
+        }
         self.source = diff.map(Arc::new);
         self.path = path.to_owned();
         self.mode = mode;
@@ -442,6 +501,7 @@ impl DiffView {
         }
         self.widest = widest;
         self.items = Rc::new(items);
+        (self.framed, self.lit) = place_frame(&self.items, self.diff().map(|d| &**d), self.frame.as_ref());
         // 没画过的行按一行高估算，滚动条从一开始就按整份 diff 的长度算
         let top = self.list.logical_scroll_top();
         self.list.reset_with_uniform_height(self.items.len(), code_line_h(cx));
@@ -617,6 +677,26 @@ impl DiffView {
         true
     }
 
+    /// 框在显示的 diff 里找到了位置、真的画出来了
+    pub fn has_frame(&self) -> bool {
+        self.framed.is_some()
+    }
+
+    /// 换 AI 审查框出的块。`reveal`：框里有点亮的行时把第一行滚进视野，否则把框的第一行滚到顶上、上面留一行上下文
+    pub fn set_frame(&mut self, frame: Option<Frame>, reveal: bool, cx: &mut Context<Self>) {
+        self.frame = frame;
+        (self.framed, self.lit) = place_frame(&self.items, self.diff().map(|d| &**d), self.frame.as_ref());
+        if reveal {
+            let lit = self.items.iter().position(|item| item_lines(item).iter().any(|l| self.lit.contains(l)));
+            match (lit, self.framed) {
+                (Some(ix), _) => self.list.scroll_to_reveal_item(ix),
+                (None, Some((first, _))) => self.list.scroll_to(ListOffset { item_ix: first.saturating_sub(1), offset_in_item: px(0.) }),
+                (None, None) => {}
+            }
+        }
+        cx.notify();
+    }
+
     /// 不换行时最多能往右滚多少
     fn max_scroll(&self, cx: &App) -> f32 {
         let p = prefs(cx);
@@ -710,6 +790,8 @@ fn code_line(this: &Entity<DiffView>, v: &DiffView, ix: usize, h: usize, i: usiz
     let prefs = prefs(cx);
     let editable = v.editable(cx) && matches!(line.kind, '+' | '-');
     let selected = v.selected.contains(&(h, i));
+    // AI 审查框里点亮的行：行号换强调色，左边一个 ▸，再垫一层更深的强调色
+    let lit = v.lit.contains(&(h, i));
     let (bar, bg) = match line.kind {
         '+' => (p.diff_added, alpha(p.diff_added, 0.15)),
         '-' => (p.diff_deleted, alpha(p.diff_deleted, 0.15)),
@@ -719,7 +801,10 @@ fn code_line(this: &Entity<DiffView>, v: &DiffView, ix: usize, h: usize, i: usiz
     let (text, styles) = display(&line.text, spans, prefs.hidden, p);
     // 行号栏和增删记号栏随代码字号等比放宽
     let k = v.size / FS_SM;
-    let no = |n: Option<u32>| div().flex_none().w(px(48. * k)).pr(px(8.)).flex().justify_end().text_color(p.muted).opacity(0.6).child(n.map(|n| n.to_string()).unwrap_or_default());
+    let no = |n: Option<u32>| {
+        let cell = div().flex_none().w(px(48. * k)).pr(px(8.)).flex().justify_end().child(n.map(|n| n.to_string()).unwrap_or_default());
+        if lit { cell.text_color(p.accent).font_weight(gpui::FontWeight::BOLD) } else { cell.text_color(p.muted).opacity(0.6) }
+    };
     let sign_color = if matches!(line.kind, '+' | '-') { p.text } else { p.muted };
     let wrap = prefs.wrap;
     let shift = if wrap { 0. } else { v.scroll_x };
@@ -765,6 +850,9 @@ fn code_line(this: &Entity<DiffView>, v: &DiffView, ix: usize, h: usize, i: usiz
         .line_height(code_line_h(cx))
         .pl(px(3.))
         .bg(if selected { p.selection } else { bg });
+    if lit {
+        row = row.child(div().absolute().inset_0().bg(alpha(p.accent, 0.18))).child(div().absolute().left(px(6.)).top_0().bottom_0().flex().items_center().text_color(p.accent).font_weight(gpui::FontWeight::BOLD).child("▸"));
+    }
     let numbers = match half {
         None => vec![no(line.old_no), no(line.new_no)],
         Some(old) => vec![no(if old { line.old_no } else { line.new_no })],
@@ -826,7 +914,7 @@ fn render_item(this: &Entity<DiffView>, ix: usize, cx: &App) -> AnyElement {
     let v = this.read(cx);
     let p = palette(cx).clone();
     let Some(item) = v.items.get(ix).cloned() else { return div().into_any_element() };
-    match item {
+    let row = match item {
         Item::Hunk(h) => {
             let d = v.diff().unwrap();
             let editable = v.editable(cx);
@@ -896,7 +984,33 @@ fn render_item(this: &Entity<DiffView>, ix: usize, cx: &App) -> AnyElement {
                 .child(div().flex_1().min_w_0().overflow_hidden().border_l_1().border_color(p.border).child(half(r, false)))
                 .into_any_element()
         }
+    };
+    match (v.framed, &v.frame) {
+        (Some((first, last)), Some(f)) if (first..=last).contains(&ix) => frame_row(row, ix == first, ix == last, &f.label, &p),
+        _ => row,
     }
+}
+
+/// AI 审查框出的块里的一行：垫一层淡强调色，左右两边画强调色的框（首行加上边、末行加下边），首行右上角放块号标签。
+/// 底色垫在行的下面、框画在行的上面，增删行左边的色条盖不住框
+fn frame_row(row: AnyElement, first: bool, last: bool, label: &str, p: &Palette) -> AnyElement {
+    let edge = div().absolute().inset_0().border_l_4().border_r_2().when(first, |s| s.border_t_2()).when(last, |s| s.border_b_2()).border_color(p.accent);
+    let tag = first.then(|| {
+        div()
+            .absolute()
+            .top(px(2.))
+            .right(px(8.))
+            .px(px(6.))
+            .rounded(R_SM)
+            .bg(p.accent)
+            .text_color(p.on_accent)
+            .font_family(crate::theme::UI)
+            .text_size(FS_SM)
+            .font_weight(gpui::FontWeight::BOLD)
+            .line_height(px(16.))
+            .child(label.to_owned())
+    });
+    div().relative().w_full().child(div().absolute().inset_0().bg(alpha(p.accent, 0.08))).child(row).child(edge).children(tag).into_any_element()
 }
 
 impl Render for DiffView {
@@ -1175,6 +1289,30 @@ mod tests {
 
     fn l(kind: char) -> Line {
         Line { kind, text: String::new(), old_no: None, new_no: None }
+    }
+
+    fn numbered(kind: char, old: Option<u32>, new: Option<u32>) -> Line {
+        Line { kind, text: String::new(), old_no: old, new_no: new }
+    }
+
+    #[test]
+    fn frame_covers_the_block_in_both_views_and_lights_detail_lines() {
+        // 上下文、新增 15、删除旧 13、新增 16、上下文：块从新增 15 框到新增 16
+        let lines = vec![numbered(' ', Some(12), Some(14)), numbered('+', None, Some(15)), numbered('-', Some(13), None), numbered('+', None, Some(16)), numbered(' ', Some(14), Some(17))];
+        let d = Diff { binary: false, too_large: false, hunks: vec![engine::diff::Hunk { header: String::new(), lines }], images: None, next: None, paged: false, clipped: false };
+        let mut frame = Frame { old: Some((13, 13)), new: Some((15, 16)), label: String::new(), focus: vec![(16, 16)] };
+        let unified: Vec<Item> = std::iter::once(Item::Hunk(0)).chain((0..5).map(|i| Item::Line(0, i))).collect();
+        assert_eq!(place_frame(&unified, Some(&d), Some(&frame)), (Some((2, 4)), HashSet::from([(0, 3)])));
+        // 并排时删除和紧跟的新增排成一行
+        let split: Vec<Item> = std::iter::once(Item::Hunk(0)).chain(split_rows(&d.hunks[0].lines).into_iter().map(|(l, r)| Item::Split(0, l, r))).collect();
+        assert_eq!(place_frame(&split, Some(&d), Some(&frame)), (Some((2, 3)), HashSet::from([(0, 3)])));
+        // 细项写的行号对不上新文件的行：按旧文件行号点亮删除行
+        frame.focus = vec![(13, 13)];
+        assert_eq!(place_frame(&unified, Some(&d), Some(&frame)).1, HashSet::from([(0, 2)]));
+        // 块不在这份 diff 里：不画框
+        frame.new = Some((40, 41));
+        frame.old = None;
+        assert_eq!(place_frame(&unified, Some(&d), Some(&frame)), (None, HashSet::new()));
     }
 
     #[test]

@@ -59,6 +59,9 @@ pub struct Resolved {
     pub right: Option<String>,
 }
 
+/// 文件里的行号范围，含两头
+pub type LineRange = (u32, u32);
+
 /// 一个改动块：`@@` 区块，行带前缀（' ' 上下文、'+' 新增、'-' 删除、'\\' 文件末尾无换行）
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -98,6 +101,34 @@ impl Block {
             }
         }
         (None, None)
+    }
+
+    /// 第一处到最后一处增删（含夹在中间的上下文）在旧文件、新文件里的行号范围，diff 里框出这一块用。
+    /// 纯新增没有旧的一边，纯删除没有新的一边，没有增删时两边都没有
+    pub fn span(&self) -> (Option<LineRange>, Option<LineRange>) {
+        let changed = |l: &&String| l.starts_with(['+', '-']);
+        let (Some(first), Some(last)) = (self.lines.iter().position(|l| changed(&l)), self.lines.iter().rposition(|l| changed(&l))) else { return (None, None) };
+        let grow = |r: Option<LineRange>, n: u32| Some(r.map_or((n, n), |(lo, _)| (lo, n)));
+        let (mut old, mut new) = (self.old_start, self.new_start);
+        let (mut olds, mut news) = (None, None);
+        for (i, l) in self.lines.iter().enumerate().take(last + 1) {
+            // 这一行占哪一边：增加只在新文件，删除只在旧文件，上下文两边都有
+            let (in_old, in_new) = match l.chars().next() {
+                Some('+') => (false, true),
+                Some('-') => (true, false),
+                Some('\\') => (false, false),
+                _ => (true, true),
+            };
+            if i >= first && in_old {
+                olds = grow(olds, old);
+            }
+            if i >= first && in_new {
+                news = grow(news, new);
+            }
+            old += u32::from(in_old);
+            new += u32::from(in_new);
+        }
+        (olds, news)
     }
 
     /// 新文件里的行范围（纯删除时是旧文件的），如 `L12-L20`
@@ -410,8 +441,21 @@ mod tests {
         assert_eq!(one.fingerprint, moved.fingerprint);
         assert_ne!(one.fingerprint, other.fingerprint);
         assert_eq!(moved.first_change(), (Some(41), None));
+        assert_eq!(moved.span(), (Some((41, 41)), Some((43, 43))));
         assert_eq!(moved.range(), "L43");
         let deleted = Block::new("f.rs", "@@ -5,4 +5,1 @@".into(), vec![" a".into(), "-b".into(), "-c".into(), "-d".into()]);
         assert_eq!(deleted.range(), "L6-L8");
+        assert_eq!(deleted.span(), (Some((6, 8)), None));
+    }
+
+    #[test]
+    fn block_span_covers_first_to_last_change_with_context_between() {
+        let lines = [" a", "+b", " c", "-d", "+e", " f"].map(String::from).to_vec();
+        let block = Block::new("f.rs", "@@ -10,4 +10,5 @@".into(), lines);
+        // 旧文件：c 是 11、d 是 12；新文件：b 是 11、c 是 12、e 是 13；前后的 a、f 不算
+        assert_eq!(block.span(), (Some((11, 12)), Some((11, 13))));
+        let added = Block::new("f.rs", "@@ -3,0 +4,2 @@".into(), vec!["+x".into(), "+y".into()]);
+        assert_eq!(added.span(), (None, Some((4, 5))));
+        assert_eq!(Block::new("f.rs", "@@ -1 +1 @@".into(), vec![" a".into()]).span(), (None, None));
     }
 }
