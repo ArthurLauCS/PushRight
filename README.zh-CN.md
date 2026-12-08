@@ -23,6 +23,8 @@
 
 ## 本版更新
 
+**1.8.0** 新增「AI 审查」页，在提交前用白话逐块解释每处改动：改之前做什么、为什么改、逐点拆解和可能的新问题。支持三种审查范围（工作区、分支已提交、已提交 + 工作区）、按块缓存与增量文件记忆、审查历史、把「需 AI 复核」批注写出到不进 `git status` 的 `.ai-review/current.md`，以及用正则忽略规则在全量分析时跳过测试或生成文件。后端可选本机只读 `agy` 或 OpenAI / Anthropic 兼容接口。详见[发行说明](docs/RELEASE_1.8.0.md)。
+
 **1.7.0** 帮你审查、落地分散在多个工作树里的改动。**改动分组**：把本地更改里的文件分进有名字的组，每组单独提交，组名就是提交说明。**审阅标记**：记住文件审阅时的样子，之后再改时 diff 只显示审阅后的新改动，已审阅的文件可以隐藏。工作树页可以列出所有打开过和最近打开的仓库的工作树，显示是否已合并、未推送提交和最后活动时间；**清理已合并**会删掉已合并、无改动且已推送的工作树。`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 缩放 diff 和冲突视图里的代码；代码改用随应用打包的 Maple Mono CN 字体，中文行能对齐。详见[发行说明](docs/RELEASE_1.7.0.md)。
 
 **1.6.2** 在合并、摘取、撤销进行中提交时，去掉 Git 预填说明里的注释行（如 `# Conflicts:` 列表）。同时发布扩展 **1.3.0**：关联工作树和子模块里在终端提交后，源代码管理会刷新；分支选择框选中已在别的工作树签出的分支时，直接打开那个工作树；搜索提交可以直接输入内容。详见[发行说明](docs/RELEASE_1.6.2.md)。
@@ -51,23 +53,23 @@ VS Code／Cursor 中的 **PushRight: 打开提交图** 和 **在提交图中定�
 
 桌面应用每分钟刷新所有已打开的仓库，打开仓库时及之后每十分钟自动 fetch，后台页签也生效。两项默认开启，可在语言选择框旁的“自动刷新与获取”中分别关闭。仓库忙碌时延后执行，失败写入命令日志并按周期重试；后台 fetch 保留 `FETCH_HEAD`、暂存区和工作区文件。强制推送增加 `--force-if-includes` 检查，防止覆盖后台刚获取但未在本地整合的远端提交。应用退出后不执行定时任务，扩展版不启用这些定时器。
 
-当前版本为 **v1.7.0 正式版（MIT 许可）**，提供 Windows x64 安装包。首次启动默认英文，内置完整英文和简体中文语言包，可在右上角切换，选择会保存在本机。界面、提示、操作说明和应用自身的错误均提供双语；仓库内容和 Git / 系统原始输出保持原文，系统原生对话框使用系统语言。
+当前版本为 **v1.8.0 正式版（MIT 许可）**，提供 Windows x64 安装包。首次启动默认英文，内置完整英文和简体中文语言包，可在右上角切换，选择会保存在本机。界面、提示、操作说明和应用自身的错误均提供双语；仓库内容和 Git / 系统原始输出保持原文，系统原生对话框使用系统语言。
 
 ![PushRight 1.6.0：提交图、分支与文件差异](docs/images/desktop-1.6.0.png)
 
 第一张截图来自 1.6.0 桌面程序，打开的是 PushRight 自己的仓库；另一张来自 1.2.0，使用虚构作者和本地示例仓库。
 
-本版源码：[ZIP](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.7.0.zip) · [tar.gz](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.7.0.tar.gz)。
+本版源码：[ZIP](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.8.0.zip) · [tar.gz](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.8.0.tar.gz)。
 
 ## 下载与安装
 
-**[下载桌面安装包](https://github.com/ArthurLauCS/PushRight/releases/download/v1.7.0/PushRight-Setup-1.7.0.exe)** · **[下载 VSIX（VS Code / Cursor）](https://github.com/ArthurLauCS/PushRight/releases/download/v1.6.2/pushright-win32-x64-1.3.0.vsix)** · [SHA256 校验值](https://github.com/ArthurLauCS/PushRight/releases/download/v1.7.0/SHA256SUMS.txt)
+**[下载桌面安装包](https://github.com/ArthurLauCS/PushRight/releases/download/v1.8.0/PushRight-Setup-1.8.0.exe)** · **[下载 VSIX（VS Code / Cursor）](https://github.com/ArthurLauCS/PushRight/releases/download/v1.6.2/pushright-win32-x64-1.3.0.vsix)** · [SHA256 校验值](https://github.com/ArthurLauCS/PushRight/releases/download/v1.8.0/SHA256SUMS.txt)
 
-从 [GitHub Releases](https://github.com/ArthurLauCS/PushRight/releases/tag/v1.7.0) 下载 `PushRight-Setup-1.7.0.exe`，运行安装程序。安装到当前用户的 `%LOCALAPPDATA%\Programs\PushRight`，不需要管理员权限。
+从 [GitHub Releases](https://github.com/ArthurLauCS/PushRight/releases/tag/v1.8.0) 下载 `PushRight-Setup-1.8.0.exe`，运行安装程序。安装到当前用户的 `%LOCALAPPDATA%\Programs\PushRight`，不需要管理员权限。
 
 - 支持 Windows 10 / 11 x64；本次发布在 Windows x64 上构建和验证。
 - 需要安装 [Git for Windows](https://git-scm.com/downloads/win)，并确保 `git` 在 PATH 中可用。
-- 安装包尚未进行代码签名，Windows 可能显示未知发布者提示。Release 附有 `SHA256SUMS.txt`，可用 PowerShell 的 `Get-FileHash .\PushRight-Setup-1.7.0.exe -Algorithm SHA256` 核对文件。
+- 安装包尚未进行代码签名，Windows 可能显示未知发布者提示。Release 附有 `SHA256SUMS.txt`，可用 PowerShell 的 `Get-FileHash .\PushRight-Setup-1.8.0.exe -Algorithm SHA256` 核对文件。
 
 安装器支持英文和简体中文，应用语言独立选择。从 1.1.x 升级时会自动卸载旧版。偏好保存在 `%APPDATA%\PushRight\settings.json`；1.1.x 的语言、主题、时区、差异配色、作者样式和最近仓库不会迁移，需要重新设置一次。
 
@@ -127,6 +129,19 @@ PushRight 使用系统 Git 的凭据管理器或 SSH 配置；遇到认证失败
 
 如果环境变量或 `author.*` / `committer.*` / 工作树配置覆盖了这两个值，界面会显示实际身份并提示覆盖情况。修补上次提交会保留原作者，界面显示本次提交者。
 
+### AI 审查
+
+从侧栏进入「AI 审查」页，也可从「本地更改」或「版本比较」页的快捷按钮直接跳过去（版本比较页在右边是当前分支时可用）。
+
+- **三种范围**：**工作区**（`HEAD` 到当前工作区）、**分支已提交**（当前分支相对目标分支）和**已提交 + 工作区**。分支范围默认从共同祖先比较，按仓库记住目标分支。工作区范围可选把未跟踪文本文件当作整文件新增分析；未跟踪的符号链接和链接目录里的文件只列出，不读取也不发给 AI。
+- **三栏布局**：左侧文件树（带每个文件的分析状态）、中间原生 diff、右侧 AI 评注。两条分隔线可拖动，左右两栏均可收起，也支持禅模式；点评注卡片会把 diff 滚到对应改动块。
+- **按块缓存与文件记忆**：每个 Git 差异块按路径和内容缓存，重跑、换范围或跨工作树时没改动的块直接复用。文件改过后再分析会带着上次审查的记忆（按范围类型分开，含未提交改动的范围还按工作树分开），说明上次指出的风险有没有修掉。
+- **审查历史**：单文件和全量分析都记在 `%APPDATA%\PushRight\ai-review\`（每仓库最多留 30 条），代码提交后也能回看当时的评注。
+- **标记与导出**：每块可标「已审核」或「需 AI 复核」并写一句批注；复核批注会写出到 `.ai-review/current.md` 供 AI 编程工具读取回修，并通过 `info/exclude` 排除，不进 `git status`。
+- **单文件出错不中断**：单个文件超时或请求报错时标为「出错」，整轮继续处理其余文件；连续两个文件出错或后端本身不可用时才停下。
+- **忽略文件**：在「AI 设置」里每行填一条正则，对仓库相对路径做子串匹配（如 `^tests/`、`_test\.rs$`）。打开文件树上方的「忽略匹配文件」开关后，全量分析、全部强制重审、全局要点和全量历史快照都会跳过命中的文件。它们仍留在文件树里并变灰：没分析过的标「已忽略」，分析过的照常显示风险或复核标记，也仍能看 diff 和单文件分析。
+- **两个后端**：支持本机 `agy`（免 API Key，只读模式运行，禁用写入、命令、URL 和 MCP 权限）或 OpenAI / Anthropic 兼容接口，API Key 存在 Windows 凭据管理器里。
+
 ### 大仓库与大文件
 
 首屏只加载 2000 条提交，完整历史后台补齐；提交图使用紧凑骨架、每 1024 行的检查点，以及按可见窗口获取作者和标题。切换已有分支、引用重命名时，只更新标记和选中行，提交起点集合不变就复用提交图。
@@ -142,6 +157,7 @@ PushRight 使用系统 Git 的凭据管理器或 SSH 配置；遇到认证失败
 - GitHub 拉取请求和 GitLab 合并请求（含自建服务器）：列表，详情里看 CI 检查、审阅、提交和改动文件；检出、合并、批准、关闭和新建；GitLab 上新建时选指派人和审核者，之后可以改审核者；在差异里选行发评论，查看已有的行评论。令牌从环境变量、`gh` 或 Git 凭据里找，也可粘贴一次，存进 Windows 凭据管理器。
 - 暂存、取消暂存、提交、修改上次提交；按文件、差异块或选中行处理变更；改动分组，按组逐个提交。
 - 本地更改的审阅标记：审阅后又改过的文件只显示新改动，已审阅的文件可以隐藏。
+- AI 审查页：三种范围、按块缓存、增量文件记忆、审查历史、`.ai-review/current.md` 复核导出、正则忽略规则，支持本机 `agy` 和 OpenAI / Anthropic 兼容接口。
 - 分支创建、切换、重命名与删除；合并、变基、cherry-pick、revert、reset 和标签操作。
 - Fetch、明确选择变基或合并的 Pull、明确选择目标的 Push，以及 stash 操作。
 - Worktree 管理，跨仓库的工作树总览和已合并工作树清理；冲突块处理、进行中操作的继续与中止。
@@ -175,7 +191,8 @@ code --install-extension extension/pushright-win32-x64-1.3.0.vsix
 - 提交列表只渲染可见行，但完整历史仍会在后台读取；超大仓库的时间和内存开销需要进一步实测优化。
 - 大补丁按页只读预览，分页会重新扫描补丁；Git 子进程在输出前仍可能消耗较多时间和内存。部分暂存/丢弃继续限制为 4 MiB。
 - 提交图最多显示 24 条轨道，实际数量随面板宽度变化；高度并行的复杂历史可能无法显示所有连线。
-- 改动分组和审阅标记只在桌面版里，按整个文件处理；扩展还没有。
+- 改动分组、审阅标记和 AI 审查只在桌面版里（改动分组和审阅标记按整个文件处理）；扩展还没有。
+- AI 审查需要本机已安装并登录 `agy`，或填写 OpenAI / Anthropic 兼容接口的 API Key；分析时选定范围内改动的代码会发给所选后端。
 - 尚未提供自动更新，也未发布 macOS / Linux 安装包。
 - 部分操作提供撤销入口，并非所有 Git 操作都能撤销；删除分支、丢弃变更、重置等操作前应检查提示。
 
