@@ -80,6 +80,12 @@ fn risk_color(p: &Palette, r: Option<Risk>) -> Hsla {
     }
 }
 
+/// AI 文字里的 `**重点**` 记号去掉再显示
+// TODO: 把 **重点** 按所在区域的语义着色，代替直接去掉记号
+fn plain(s: &str) -> String {
+    s.replace("**", "")
+}
+
 /// 状态点：8px 实心方块或空心方块，形状配文字，不单靠颜色
 fn dot(color: Hsla, hollow: bool) -> gpui::Div {
     let d = div().flex_none().size(px(8.)).rounded(px(2.));
@@ -192,14 +198,21 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
-/// 分析一个文件：命中缓存的块直接用；其余的块一次请求发出去，文件分析过就带上上次的精简记忆
+/// 分析一个文件：命中缓存的块直接用；其余的块一次请求发出去，文件分析过就带上上次的精简记忆。
+/// 回复带全文修改概览，命中缓存的块只给标题，概览照样覆盖整个文件
 fn work(j: Job) -> Outcome {
     let mut o = Outcome { path: j.file.path.clone(), blocks: j.file.blocks.iter().map(|b| b.fingerprint.clone()).collect(), at: now(), ..Default::default() };
-    let (misses, memory) = {
+    let (misses, reviewed, memory) = {
         let mut s = j.store.lock().unwrap();
-        let misses: Vec<Block> = j.file.blocks.iter().filter(|b| j.force || s.hit(&b.fingerprint).is_none()).cloned().collect();
+        let (mut misses, mut reviewed) = (Vec::new(), Vec::new());
+        for b in &j.file.blocks {
+            match s.hit(&b.fingerprint).filter(|_| !j.force) {
+                Some(a) => reviewed.push(a.title),
+                None => misses.push(b.clone()),
+            }
+        }
         let memory = if misses.is_empty() { None } else { s.memory(&j.slot, &j.file.path, &j.file.blocks) };
-        (misses, memory)
+        (misses, reviewed, memory)
     };
     o.reused = j.file.blocks.len() - misses.len();
     if misses.is_empty() {
@@ -209,7 +222,7 @@ fn work(j: Job) -> Outcome {
         return o;
     }
     let ids: Vec<(String, &Block)> = misses.iter().enumerate().map(|(i, b)| (format!("b{}", i + 1), b)).collect();
-    let input = FileInput { path: &j.file.path, status: j.file.status, old_path: j.file.old_path.as_deref(), blocks: ids.clone() };
+    let input = FileInput { path: &j.file.path, status: j.file.status, old_path: j.file.old_path.as_deref(), blocks: ids.clone(), reviewed };
     let user = prompt::analysis_user(&input, &j.background, &j.conventions, memory.as_ref().unwrap_or(&Memory::default()));
     let reply = j.client.lock().unwrap().complete(&prompt::analysis_system(j.lang), &user, &j.cancel);
     match reply.and_then(|r| prompt::parse_analysis(&r)) {
@@ -229,9 +242,12 @@ fn work(j: Job) -> Outcome {
             } else {
                 o.fresh = answered;
             }
-            // 有块没回：记忆留着上一版，补分析那几块时模型还看得到上次的结论
+            // 有块没回：记忆留着上一版，补分析那几块时模型还看得到上次的结论；概览也不记，它说的块不全
             if o.missing == 0 {
                 s.remember(&j.slot, &j.file.path, &j.file.blocks, Some(r.previous));
+                if !r.summary.is_empty() {
+                    s.put_summary(&j.file.blocks, r.summary);
+                }
             }
             let _ = s.save();
         }
@@ -1352,6 +1368,10 @@ impl AiReview {
             head = head.child(btn("ai-force-file").small().text(a.force_file).tip(a.force_file_tip).on_click(cx.listener(move |this, _, _, cx| this.analyze_file(p1.clone(), true, cx))));
         }
         out.push(head.into_any_element());
+        // 全文修改概览：文件的块正好是分析时那一组才有；旧缓存没有概览，只看下面各块的评注
+        if let Some(text) = self.store.lock().unwrap().summary(f.blocks.iter().map(|b| &b.fingerprint)) {
+            out.push(div().px(px(12.)).pb(px(8.)).font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(plain(text)).into_any_element());
+        }
         // 和文件树一致：分析过的照常显示旧评注和「强制重审」，不再提示
         let failed = self.outcomes.get(&path).is_some_and(|o| o.failure().is_some());
         if ignored && shows_ignored(&state, failed) {

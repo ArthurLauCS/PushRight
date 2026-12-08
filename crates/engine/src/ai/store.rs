@@ -1,10 +1,11 @@
 //! 每个仓库一份 AI 审查数据（应用数据目录里的一个 JSON，不碰工作区）：
 //! - 块级缓存：指纹 → 评注和块的原文。同一块在哪种审查范围下出现都直接复用，界面语言不进指纹
+//! - 文件概览：文件所有块的指纹 → 一两句全文修改概览，和块级缓存一样跨范围复用；没有概览的文件（旧缓存）照常显示各块评注
 //! - 文件记忆：按「格子 + 路径」记每个文件上次分析时的块指纹和「上次风险修了没有」，下次只改了几块时带给模型做增量更新。
 //!   格子见 `slot`：工作区那次的结论不带进分支对比，一个工作树的结论也不带进另一个工作树
 //! - 人工标记：每块「已审核 / 需 AI 复核」和一句批注
 //! - 仓库规范摘要：规范文件的哈希变了就重新提炼
-//! - 审查历史：最近 30 次；超过 14 天没用到、也没有历史或记忆引用的块自动清掉
+//! - 审查历史：最近 30 次；超过 14 天没用到、也没有历史或记忆引用的块自动清掉，没有引用的文件概览也清掉
 
 use super::scope::{Block, Kind, Scope};
 use super::{now, sha1, Analysis, Followup, TopItem};
@@ -94,6 +95,8 @@ pub struct Entry {
 #[serde(default)]
 pub struct Data {
     pub blocks: HashMap<String, CachedBlock>,
+    /// 文件全文修改概览：按文件这次所有块的指纹记（`summary_key`），块完全相同时在哪种范围、哪个工作树下都直接复用
+    pub summaries: HashMap<String, String>,
     /// 格子（`slot`）→ 路径 → 文件记忆。旧版按路径记的 `files` 读的时候直接丢掉；
     /// 上一版带工作区的两种范围不分工作树（键是 `worktree` / `branchWorktree`），查不到，30 天后清掉
     pub memory: HashMap<String, HashMap<String, FileMemory>>,
@@ -119,6 +122,11 @@ pub fn slot(kind: Kind, worktree: &str) -> String {
         Kind::Worktree => format!("worktree@{worktree}"),
         Kind::BranchWorktree => format!("branchWorktree@{worktree}"),
     }
+}
+
+/// 文件概览的键：文件全部块的指纹按顺序连起来的哈希（指纹里已经有路径）
+fn summary_key<'a>(fingerprints: impl IntoIterator<Item = &'a String>) -> String {
+    sha1(fingerprints.into_iter().map(String::as_str).collect::<Vec<_>>().join("\n").as_bytes())
 }
 
 /// 工作树按自己的 Git 目录区分（主工作区是 .git，关联工作树是 .git/worktrees/<名字>），`git worktree move` 之后不变
@@ -187,12 +195,15 @@ impl Store {
             files.retain(|_, m| m.at >= now - MEMORY_TTL);
         }
         d.memory.retain(|_, files| !files.is_empty());
-        let remembered = d.memory.values().flat_map(|files| files.values().flat_map(|m| &m.blocks));
-        let referenced: HashSet<&String> = d.history.iter().flat_map(|e| e.files.iter().flat_map(|f| &f.blocks)).chain(remembered).collect();
+        // 历史和记忆里每个文件当时的整组块
+        let file_sets: Vec<&Vec<String>> = d.history.iter().flat_map(|e| e.files.iter().map(|f| &f.blocks)).chain(d.memory.values().flat_map(|files| files.values().map(|m| &m.blocks))).collect();
+        let referenced: HashSet<&String> = file_sets.iter().flat_map(|set| set.iter()).collect();
         let stale: Vec<String> = d.blocks.iter().filter(|(k, b)| b.used < now - BLOCK_TTL && !referenced.contains(k)).map(|(k, _)| k.clone()).collect();
         for k in stale {
             d.blocks.remove(&k);
         }
+        let summarized: HashSet<String> = file_sets.into_iter().map(summary_key).collect();
+        d.summaries.retain(|k, _| summarized.contains(k));
         let blocks = &d.blocks;
         d.marks.retain(|k, m| blocks.contains_key(k) && (m.status != MarkStatus::None || !m.note.is_empty()));
     }
@@ -210,6 +221,16 @@ impl Store {
 
     pub fn analysis(&self, fingerprint: &str) -> Option<&Analysis> {
         self.data.blocks.get(fingerprint).map(|b| &b.analysis)
+    }
+
+    /// 记下文件的全文修改概览，`blocks` 是文件这次的全部块
+    pub fn put_summary(&mut self, blocks: &[Block], text: String) {
+        self.data.summaries.insert(summary_key(blocks.iter().map(|b| &b.fingerprint)), text);
+    }
+
+    /// 文件块完全是这一组时的全文修改概览
+    pub fn summary<'a>(&self, fingerprints: impl IntoIterator<Item = &'a String>) -> Option<&str> {
+        self.data.summaries.get(&summary_key(fingerprints)).map(String::as_str)
     }
 
     pub fn mark(&self, fingerprint: &str) -> Mark {
@@ -339,6 +360,31 @@ mod tests {
         // 分支已提交只看提交，哪个工作树都一样
         assert_eq!(s.top(&slot(Kind::Branch, "linked"), "c1", Some("c2")), item("branch"));
         assert!(s.top(&slot(Kind::Branch, "linked"), "c1", Some("c3")).is_empty());
+    }
+
+    #[test]
+    fn file_summary_follows_the_exact_block_set() {
+        let mut s = Store::open(std::env::temp_dir().join("pushright-ai-test-none.json"));
+        let (a, b, c) = (block("f.rs", "a"), block("f.rs", "b"), block("f.rs", "c"));
+        let fps = |bs: &[&Block]| bs.iter().map(|b| b.fingerprint.clone()).collect::<Vec<_>>();
+        s.put_summary(&[a.clone(), b.clone()], "a and b".into());
+        assert_eq!(s.summary(&fps(&[&a, &b])), Some("a and b"));
+        // 块变了（多一块、少一块、换了顺序）就没有概览，界面退回各块评注
+        assert!(s.summary(&fps(&[&a, &b, &c])).is_none());
+        assert!(s.summary(&fps(&[&a])).is_none());
+        assert!(s.summary(&fps(&[&b, &a])).is_none());
+        // 记忆或历史还引用着这组块时清理不动它，都不引用了才清掉
+        let main = slot(Kind::Worktree, "main");
+        s.remember(&main, "f.rs", &[a.clone(), b.clone()], None);
+        s.prune(now());
+        assert_eq!(s.summary(&fps(&[&a, &b])), Some("a and b"));
+        s.record(Entry { files: vec![EntryFile { path: "f.rs".into(), blocks: fps(&[&a, &b]) }], ..Default::default() });
+        s.remember(&main, "f.rs", &[a.clone(), c.clone()], None);
+        s.prune(now());
+        assert_eq!(s.summary(&fps(&[&a, &b])), Some("a and b"));
+        s.data.history.clear();
+        s.prune(now());
+        assert!(s.summary(&fps(&[&a, &b])).is_none());
     }
 
     #[test]

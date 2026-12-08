@@ -49,10 +49,11 @@ pub fn analysis_system(lang: Lang) -> String {
         "  * source: the concrete basis: the exact verified rule / skill / formatter config, or the language idiom (e.g. \"Rust 惯例写法\", match the file language), \"修 Bug 必需\", \"按需求改动\", \"清理无用代码\", \"补齐类型标注\", \"顺手格式整理\". Never guess an unverified rule name.",
         "- risks: 0-3 concrete new bugs or edge cases this exact change may introduce, each with a level: \"high\" (likely bug or data loss), \"medium\" (a real edge case worth a test), \"contract\" (callers, config tables, API, data or file formats elsewhere must stay in sync), \"low\" (minor). Explain the exact failure scenario in plain words; no generic advice; an empty list is fine.",
         &format!("- title: plain-language headline of what the block does ({limit})."),
+        "Also write fileSummary: 1-2 plain sentences on what the change to the WHOLE file does, covering the blocks below and the already-reviewed blocks listed for this file. Put code in backticks; you may mark 1-2 key words with **bold**; no HTML tags.",
         "When an earlier review of this file is given, update it instead of starting over: reuse what still holds, and in \"previous\" say for EACH earlier risk whether the current code fixed it (fixed true/false) with one plain sentence why.",
         lang_rule(lang),
         "Reply with JSON only, no prose outside the JSON:",
-        "{\"blocks\":[{\"id\":\"b1\",\"title\":\"\",\"basis\":\"code\",\"before\":\"\",\"why\":[\"\"],\"details\":[{\"where\":\"\",\"what\":\"\",\"reason\":\"\",\"source\":\"\"}],\"risks\":[{\"level\":\"low\",\"text\":\"\"}]}],\"previous\":[{\"risk\":\"\",\"fixed\":true,\"note\":\"\"}]}",
+        "{\"fileSummary\":\"\",\"blocks\":[{\"id\":\"b1\",\"title\":\"\",\"basis\":\"code\",\"before\":\"\",\"why\":[\"\"],\"details\":[{\"where\":\"\",\"what\":\"\",\"reason\":\"\",\"source\":\"\"}],\"risks\":[{\"level\":\"low\",\"text\":\"\"}]}],\"previous\":[{\"risk\":\"\",\"fixed\":true,\"note\":\"\"}]}",
     ]
     .join("\n")
 }
@@ -84,6 +85,8 @@ pub struct FileInput<'a> {
     pub status: char,
     pub old_path: Option<&'a str>,
     pub blocks: Vec<(String, &'a Block)>,
+    /// 这个文件里命中缓存、这次不重审的块的标题：写全文概览时要算上它们
+    pub reviewed: Vec<String>,
 }
 
 fn status_word(f: &FileInput) -> String {
@@ -122,6 +125,11 @@ pub fn analysis_user(file: &FileInput, background: &str, conventions: &str, memo
         out.push(String::new());
     }
     out.push(format!("File: {} ({})", file.path, status_word(file)));
+    if !file.reviewed.is_empty() {
+        out.push("Already-reviewed blocks of this file (unchanged, not shown; count them in fileSummary only):".into());
+        out.extend(file.reviewed.iter().map(|t| format!("- {t}")));
+    }
+    out.push(String::new());
     for (id, b) in &file.blocks {
         out.push(format!("### Block {id}"));
         out.push(b.header.clone());
@@ -154,6 +162,8 @@ fn list(v: &Value) -> Vec<String> {
 pub struct Reply {
     pub blocks: HashMap<String, Analysis>,
     pub previous: Vec<Followup>,
+    /// 全文修改概览；模型没写时为空
+    pub summary: String,
 }
 
 /// 回复里的块按 id 对回去；回复漏掉的块不在结果里
@@ -189,7 +199,7 @@ pub fn parse_analysis(reply: &str) -> Result<Reply> {
         .as_array()
         .map(|a| a.iter().map(|p| Followup { risk: s(&p["risk"]), fixed: p["fixed"].as_bool().unwrap_or(false), note: s(&p["note"]) }).filter(|p| !p.risk.is_empty()).collect())
         .unwrap_or_default();
-    Ok(Reply { blocks, previous })
+    Ok(Reply { blocks, previous, summary: s(&v["fileSummary"]) })
 }
 
 pub fn summary_system(lang: Lang, max: usize) -> String {
@@ -367,7 +377,10 @@ mod tests {
         assert_eq!((a.title.as_str(), a.basis.as_str(), a.why.len(), a.details.len()), ("T", "code", 1, 1));
         assert_eq!(a.risks, vec![RiskItem { level: Risk::High, text: "boom".into() }, RiskItem { level: Risk::Low, text: "plain".into() }]);
         assert_eq!(r.previous, vec![Followup { risk: "r".into(), fixed: true, note: "n".into() }]);
+        assert_eq!(r.summary, "");
         assert!(parse_analysis(r#"{"blocks":[]}"#).is_err());
+        let r = parse_analysis(r#"{"fileSummary":" 改了 **登录** 流程 ","blocks":[{"id":"b1","title":"T"}]}"#).unwrap();
+        assert_eq!(r.summary, "改了 **登录** 流程");
     }
 
     #[test]
@@ -378,14 +391,15 @@ mod tests {
     }
 
     #[test]
-    fn memory_goes_into_the_prompt() {
+    fn memory_and_reviewed_blocks_go_into_the_prompt() {
         let b = Block::new("a.rs", "@@ -1,1 +1,1 @@".into(), vec!["-x".into(), "+y".into()]);
-        let file = FileInput { path: "a.rs", status: 'M', old_path: None, blocks: vec![("b1".into(), &b)] };
+        let file = FileInput { path: "a.rs", status: 'M', old_path: None, blocks: vec![("b1".into(), &b)], reviewed: vec!["cached title".into()] };
         let memory = Memory { blocks: vec![("old".into(), Analysis { risks: vec![RiskItem { level: Risk::Medium, text: "may overflow".into() }], ..Default::default() })], notes: vec!["check the loop".into()] };
         let text = analysis_user(&file, "", "- use tabs (AGENTS.md)", &memory);
         assert!(text.contains("earlier risk [medium]: may overflow"));
         assert!(text.contains("re-check: check the loop"));
         assert!(text.contains("use tabs"));
+        assert!(text.contains("Already-reviewed blocks of this file (unchanged, not shown; count them in fileSummary only):\n- cached title"));
         assert!(text.contains("### Block b1\n@@ -1,1 +1,1 @@\n-x\n+y"));
     }
 }
