@@ -23,6 +23,8 @@
 
 ## 本版更新
 
+**1.9.0** 升级了「AI 审查」页：新增跨文件 5 维度**全局深度审查**、单文件全文概览、重做的右栏评注卡片和 Diff 黄色框选。全量分析完成后（或通过「仅重跑全局审查」复用已有分析结果），应用会跨文件核查逻辑与数据流、接口契约与持久化兼容、异常边界与并发、仓库规范以及测试缺口，并在导出 `.ai-review/current.md` 时把高、中、契约级跨文件发现附在顶部。「当前文件」页签顶部新增「全文修改概览」框，下方改动卡片采用「改之前 → 为什么改」、可点的「逐点拆解」和按等级着色的「可能的新问题」框，并支持行内代码和加粗关键词着色；点击卡片、跳转芯片或全局位置芯片会在统一、并排和整文件 diff 中用黄色外框框出对应块，点细项则在框内以 `▸` 点亮目标行。详见[发行说明](docs/RELEASE_1.9.0.md)。
+
 **1.8.0** 新增「AI 审查」页，在提交前用白话逐块解释每处改动：改之前做什么、为什么改、逐点拆解和可能的新问题。支持三种审查范围（工作区、分支已提交、已提交 + 工作区）、按块缓存与增量文件记忆、审查历史、把「需 AI 复核」批注写出到不进 `git status` 的 `.ai-review/current.md`，以及用正则忽略规则在全量分析时跳过测试或生成文件。后端可选本机只读 `agy` 或 OpenAI / Anthropic 兼容接口。详见[发行说明](docs/RELEASE_1.8.0.md)。
 
 **1.7.0** 帮你审查、落地分散在多个工作树里的改动。**改动分组**：把本地更改里的文件分进有名字的组，每组单独提交，组名就是提交说明。**审阅标记**：记住文件审阅时的样子，之后再改时 diff 只显示审阅后的新改动，已审阅的文件可以隐藏。工作树页可以列出所有打开过和最近打开的仓库的工作树，显示是否已合并、未推送提交和最后活动时间；**清理已合并**会删掉已合并、无改动且已推送的工作树。`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 缩放 diff 和冲突视图里的代码；代码改用随应用打包的 Maple Mono CN 字体，中文行能对齐。详见[发行说明](docs/RELEASE_1.7.0.md)。
@@ -53,23 +55,23 @@ VS Code／Cursor 中的 **PushRight: 打开提交图** 和 **在提交图中定�
 
 桌面应用每分钟刷新所有已打开的仓库，打开仓库时及之后每十分钟自动 fetch，后台页签也生效。两项默认开启，可在语言选择框旁的“自动刷新与获取”中分别关闭。仓库忙碌时延后执行，失败写入命令日志并按周期重试；后台 fetch 保留 `FETCH_HEAD`、暂存区和工作区文件。强制推送增加 `--force-if-includes` 检查，防止覆盖后台刚获取但未在本地整合的远端提交。应用退出后不执行定时任务，扩展版不启用这些定时器。
 
-当前版本为 **v1.8.0 正式版（MIT 许可）**，提供 Windows x64 安装包。首次启动默认英文，内置完整英文和简体中文语言包，可在右上角切换，选择会保存在本机。界面、提示、操作说明和应用自身的错误均提供双语；仓库内容和 Git / 系统原始输出保持原文，系统原生对话框使用系统语言。
+当前版本为 **v1.9.0 正式版（MIT 许可）**，提供 Windows x64 安装包。首次启动默认英文，内置完整英文和简体中文语言包，可在右上角切换，选择会保存在本机。界面、提示、操作说明和应用自身的错误均提供双语；仓库内容和 Git / 系统原始输出保持原文，系统原生对话框使用系统语言。
 
 ![PushRight 1.6.0：提交图、分支与文件差异](docs/images/desktop-1.6.0.png)
 
 第一张截图来自 1.6.0 桌面程序，打开的是 PushRight 自己的仓库；另一张来自 1.2.0，使用虚构作者和本地示例仓库。
 
-本版源码：[ZIP](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.8.0.zip) · [tar.gz](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.8.0.tar.gz)。
+本版源码：[ZIP](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.9.0.zip) · [tar.gz](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.9.0.tar.gz)。
 
 ## 下载与安装
 
-**[下载桌面安装包](https://github.com/ArthurLauCS/PushRight/releases/download/v1.8.0/PushRight-Setup-1.8.0.exe)** · **[下载 VSIX（VS Code / Cursor）](https://github.com/ArthurLauCS/PushRight/releases/download/v1.6.2/pushright-win32-x64-1.3.0.vsix)** · [SHA256 校验值](https://github.com/ArthurLauCS/PushRight/releases/download/v1.8.0/SHA256SUMS.txt)
+**[下载桌面安装包](https://github.com/ArthurLauCS/PushRight/releases/download/v1.9.0/PushRight-Setup-1.9.0.exe)** · **[下载 VSIX（VS Code / Cursor）](https://github.com/ArthurLauCS/PushRight/releases/download/v1.6.2/pushright-win32-x64-1.3.0.vsix)** · [SHA256 校验值](https://github.com/ArthurLauCS/PushRight/releases/download/v1.9.0/SHA256SUMS.txt)
 
-从 [GitHub Releases](https://github.com/ArthurLauCS/PushRight/releases/tag/v1.8.0) 下载 `PushRight-Setup-1.8.0.exe`，运行安装程序。安装到当前用户的 `%LOCALAPPDATA%\Programs\PushRight`，不需要管理员权限。
+从 [GitHub Releases](https://github.com/ArthurLauCS/PushRight/releases/tag/v1.9.0) 下载 `PushRight-Setup-1.9.0.exe`，运行安装程序。安装到当前用户的 `%LOCALAPPDATA%\Programs\PushRight`，不需要管理员权限。
 
 - 支持 Windows 10 / 11 x64；本次发布在 Windows x64 上构建和验证。
 - 需要安装 [Git for Windows](https://git-scm.com/downloads/win)，并确保 `git` 在 PATH 中可用。
-- 安装包尚未进行代码签名，Windows 可能显示未知发布者提示。Release 附有 `SHA256SUMS.txt`，可用 PowerShell 的 `Get-FileHash .\PushRight-Setup-1.8.0.exe -Algorithm SHA256` 核对文件。
+- 安装包尚未进行代码签名，Windows 可能显示未知发布者提示。Release 附有 `SHA256SUMS.txt`，可用 PowerShell 的 `Get-FileHash .\PushRight-Setup-1.9.0.exe -Algorithm SHA256` 核对文件。
 
 安装器支持英文和简体中文，应用语言独立选择。从 1.1.x 升级时会自动卸载旧版。偏好保存在 `%APPDATA%\PushRight\settings.json`；1.1.x 的语言、主题、时区、差异配色、作者样式和最近仓库不会迁移，需要重新设置一次。
 

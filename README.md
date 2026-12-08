@@ -25,6 +25,8 @@ The extension updates automatically when installed from VS Code Marketplace. The
 
 ## This release
 
+Version **1.9.0** upgrades **AI review** with a five-dimension cross-file **Global review**, whole-file summaries, a redesigned notes panel and yellow diff framing. After a full run—or on demand via **Re-run global review**—PushRight reviews analyzed blocks across files for logic and data flow, contract and persistence compatibility, edge cases and concurrency, repository conventions and test gaps, exporting high, medium and contract findings at the top of `.ai-review/current.md`. In **This file**, a **Whole-file summary** box sits above redesigned block cards (**Before**, **Why**, clickable **Details**, and **Possible new issues**) with inline code and bold keyword highlights; clicking a block card, jump chip or global location chip frames that hunk in yellow inside unified, side-by-side and full-file diffs, and clicking a detail item lights up its lines with `▸`. See the [release notes](docs/RELEASE_1.9.0.md).
+
 Version **1.8.0** adds an **AI review** page that explains every changed block in plain language before you commit: what the code did before, why it changed, a point-by-point breakdown and possible new issues. It covers three scopes (working tree, branch commits, and commits + working tree), caches unchanged blocks across runs and worktrees, keeps incremental file memory and review history, exports "Needs AI re-check" marks to `.ai-review/current.md` out of `git status`, and supports regex ignore patterns to skip generated or test files during full runs. It runs through local `agy` (read-only) or an OpenAI / Anthropic-compatible API. See the [release notes](docs/RELEASE_1.8.0.md).
 
 Version **1.7.0** helps review and land changes that pile up across several worktrees. **Change groups** sort the files on Local Changes into named groups, and each group is committed on its own with its name as the message. **Review marks** remember a file as you reviewed it: when it changes again, its diff shows only what changed since, and reviewed files can be hidden. The worktree page can list the worktrees of all open and recent repositories with merged, unpushed and last-activity columns, and **Clean up merged** removes those that are merged, clean and pushed. `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom the code in diffs and the conflict view, and code uses the bundled Maple Mono CN font, so Chinese lines align. See the [release notes](docs/RELEASE_1.7.0.md).
@@ -55,24 +57,24 @@ Chinese action labels append native Git commands across menus, dialogs, buttons 
 
 The desktop app refreshes open repositories every minute and fetches when they open and every ten minutes, including background tabs. Both defaults can be disabled independently in **Automatic refresh and fetch** beside the language selector. Busy repositories defer work; failures appear in the command log and retry on schedule. Background fetch preserves `FETCH_HEAD`, the index and working files. Force push also uses `--force-if-includes` to protect remote commits fetched in the background. These timers run while the desktop app is open, not after it exits; the extension does not enable them.
 
-**v1.8.0 (MIT licensed)** is available for Windows x64. It starts in English and includes complete English and Simplified Chinese UI packs. Switch languages in the top-right corner; your choice is remembered.
+**v1.9.0 (MIT licensed)** is available for Windows x64. It starts in English and includes complete English and Simplified Chinese UI packs. Switch languages in the top-right corner; your choice is remembered.
 
 ![PushRight 1.6.0: commit graph, branches and file differences](docs/images/desktop-1.6.0.png)
 
 The first screenshot shows the 1.6.0 desktop app on PushRight's own repository; the other screenshot, from 1.2.0, uses a local demo repository and fictional identities.
 
-Source code for this release is available as [ZIP](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.8.0.zip) or [tar.gz](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.8.0.tar.gz).
+Source code for this release is available as [ZIP](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.9.0.zip) or [tar.gz](https://github.com/ArthurLauCS/PushRight/archive/refs/tags/v1.9.0.tar.gz).
 
 ## Download and install
 
-**[Download desktop installer](https://github.com/ArthurLauCS/PushRight/releases/download/v1.8.0/PushRight-Setup-1.8.0.exe)** · **[Download VSIX (VS Code / Cursor)](https://github.com/ArthurLauCS/PushRight/releases/download/v1.6.2/pushright-win32-x64-1.3.0.vsix)** · [SHA256 checksums](https://github.com/ArthurLauCS/PushRight/releases/download/v1.8.0/SHA256SUMS.txt)
+**[Download desktop installer](https://github.com/ArthurLauCS/PushRight/releases/download/v1.9.0/PushRight-Setup-1.9.0.exe)** · **[Download VSIX (VS Code / Cursor)](https://github.com/ArthurLauCS/PushRight/releases/download/v1.6.2/pushright-win32-x64-1.3.0.vsix)** · [SHA256 checksums](https://github.com/ArthurLauCS/PushRight/releases/download/v1.9.0/SHA256SUMS.txt)
 
-Download `PushRight-Setup-1.8.0.exe` from [GitHub Releases](https://github.com/ArthurLauCS/PushRight/releases/tag/v1.8.0) and run it. It installs for the current user under `%LOCALAPPDATA%\Programs\PushRight` and needs no administrator rights.
+Download `PushRight-Setup-1.9.0.exe` from [GitHub Releases](https://github.com/ArthurLauCS/PushRight/releases/tag/v1.9.0) and run it. It installs for the current user under `%LOCALAPPDATA%\Programs\PushRight` and needs no administrator rights.
 
 - Windows 10 / 11 x64; built and checked on Windows x64.
 - Install [Git for Windows](https://git-scm.com/downloads/win) and make `git` available on PATH.
 - The installer offers English and Simplified Chinese. App language is selected independently.
-- The installer is unsigned; Windows may show an unknown-publisher prompt. Verify against the release's `SHA256SUMS.txt` using `Get-FileHash .\PushRight-Setup-1.8.0.exe -Algorithm SHA256`.
+- The installer is unsigned; Windows may show an unknown-publisher prompt. Verify against the release's `SHA256SUMS.txt` using `Get-FileHash .\PushRight-Setup-1.9.0.exe -Algorithm SHA256`.
 
 Upgrading from 1.1.x removes the previous version automatically. Preferences are now stored in `%APPDATA%\PushRight\settings.json`; language, theme, time zone, diff colors, author styles and recent repositories from 1.1.x are not carried over and need to be set once again.
 
