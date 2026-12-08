@@ -3,10 +3,10 @@
 
 use super::backend::extract_json;
 use super::scope::Block;
-use super::{Analysis, Detail, Followup, Risk, RiskItem, TopItem};
+use super::{Analysis, Detail, Dimension, Finding, Followup, GlobalReview, Place, Risk, RiskItem};
 use crate::Result;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,6 +18,8 @@ pub enum Lang {
 /// 一个块在提示词里最多放这么多行；压缩过的单行文件每行也截断
 const MAX_BLOCK_LINES: usize = 300;
 const MAX_LINE_CHARS: usize = 400;
+/// 全局深度审查里各块原文加起来最多约这么多字节，评注总是全带上
+const MAX_REVIEW_DIFF_BYTES: usize = 120_000;
 
 fn lang_rule(lang: Lang) -> &'static str {
     match lang {
@@ -89,25 +91,42 @@ pub struct FileInput<'a> {
     pub reviewed: Vec<String>,
 }
 
-fn status_word(f: &FileInput) -> String {
-    match f.status {
+fn status_word(status: char, old_path: Option<&str>) -> String {
+    match status {
         '?' => "new untracked file".into(),
         'A' => "added".into(),
         'D' => "deleted".into(),
-        'R' => format!("renamed from {}", f.old_path.unwrap_or("?")),
+        'R' => format!("renamed from {}", old_path.unwrap_or("?")),
         _ => "modified".into(),
     }
 }
 
-pub fn analysis_user(file: &FileInput, background: &str, conventions: &str, memory: &Memory) -> String {
-    let mut out = Vec::new();
-    out.push(format!("Developer background note: {}", if background.trim().is_empty() { "(none)" } else { background.trim() }));
-    out.push(String::new());
+/// 块的原文：最多 `MAX_BLOCK_LINES` 行，每行截断
+fn block_lines(out: &mut Vec<String>, b: &Block) {
+    out.push(b.header.clone());
+    for l in b.lines.iter().take(MAX_BLOCK_LINES) {
+        out.push(clip_line(l));
+    }
+    if b.lines.len() > MAX_BLOCK_LINES {
+        out.push(format!("... ({} more lines not shown)", b.lines.len() - MAX_BLOCK_LINES));
+    }
+}
+
+fn background_line(background: &str) -> String {
+    format!("Developer background note: {}", if background.trim().is_empty() { "(none)" } else { background.trim() })
+}
+
+fn conventions_lines(out: &mut Vec<String>, conventions: &str) {
     if !conventions.trim().is_empty() {
         out.push("Repository conventions summary (already checked; do not re-read these files unless something is missing):".into());
         out.push(conventions.trim().to_owned());
         out.push(String::new());
     }
+}
+
+pub fn analysis_user(file: &FileInput, background: &str, conventions: &str, memory: &Memory) -> String {
+    let mut out = vec![background_line(background), String::new()];
+    conventions_lines(&mut out, conventions);
     if !memory.is_empty() {
         out.push("Earlier review of this file (those blocks have changed since; update the conclusions):".into());
         for (title, a) in &memory.blocks {
@@ -124,7 +143,7 @@ pub fn analysis_user(file: &FileInput, background: &str, conventions: &str, memo
         }
         out.push(String::new());
     }
-    out.push(format!("File: {} ({})", file.path, status_word(file)));
+    out.push(format!("File: {} ({})", file.path, status_word(file.status, file.old_path)));
     if !file.reviewed.is_empty() {
         out.push("Already-reviewed blocks of this file (unchanged, not shown; count them in fileSummary only):".into());
         out.extend(file.reviewed.iter().map(|t| format!("- {t}")));
@@ -132,13 +151,7 @@ pub fn analysis_user(file: &FileInput, background: &str, conventions: &str, memo
     out.push(String::new());
     for (id, b) in &file.blocks {
         out.push(format!("### Block {id}"));
-        out.push(b.header.clone());
-        for l in b.lines.iter().take(MAX_BLOCK_LINES) {
-            out.push(clip_line(l));
-        }
-        if b.lines.len() > MAX_BLOCK_LINES {
-            out.push(format!("... ({} more lines not shown)", b.lines.len() - MAX_BLOCK_LINES));
-        }
+        block_lines(&mut out, b);
         out.push(String::new());
     }
     out.join("\n")
@@ -202,48 +215,123 @@ pub fn parse_analysis(reply: &str) -> Result<Reply> {
     Ok(Reply { blocks, previous, summary: s(&v["fileSummary"]) })
 }
 
-pub fn summary_system(lang: Lang, max: usize) -> String {
-    let len = match lang {
-        Lang::Zh => "at most 68 Chinese characters",
-        Lang::En => "at most 140 characters",
+pub fn review_system(lang: Lang) -> String {
+    let limit = match lang {
+        Lang::Zh => "at most 40 Chinese characters",
+        Lang::En => "at most 90 characters",
     };
     [
-        format!("From the reviewed changes below, pick at most {max} things the developer should look at before committing, most important first."),
-        "Prefer high and contract risks; merge duplicates; skip changes with nothing worth attention.".into(),
-        format!("Each text names the concrete runtime problem in plain words ({len})."),
+        "You do a deep CROSS-FILE review of all the changes in the selected scope before the developer commits. Every change block below already has a per-block note; do not repeat those notes. Look for what a one-file-at-a-time review misses: how the changed files work together at runtime.".to_owned(),
+        "Review these five dimensions:".into(),
+        "- flow: cross-file logic and data flow (a value produced in one file and used in another, call order, state several files must change together)".into(),
+        "- contract: interfaces, contracts and persistence compatibility (signatures, config tables, API, saved data, file or wire formats; callers left behind; old saved data that must still load)".into(),
+        "- safety: errors, edge cases and concurrency (failure paths, empty / limit values, two actions at the same time, partial writes)".into(),
+        "- architecture: responsibilities and repository conventions (logic placed in the wrong layer, the same rule written twice, breaking the conventions summary)".into(),
+        "- tests: testing and verification gaps (changed behavior no test covers, tests that no longer check what they claim)".into(),
+        "Answer from the material given. If you have read-only file/search tools, open a direct caller or a test file only to confirm a cross-file effect you suspect, at most 3 lookups for the whole reply; every lookup makes the developer wait. NEVER invent a rule, file or function you did not actually see.".into(),
+        "For each finding write:".into(),
+        "- level: \"high\" (likely bug or data loss), \"medium\" (a real edge case worth a test), \"contract\" (callers, config tables, API, data or file formats elsewhere must stay in sync), \"low\" (minor)".into(),
+        "- dimension: one key from the list above".into(),
+        format!("- title: plain-language headline of the problem ({limit})"),
+        "- impact: 1-3 sentences on what goes wrong at runtime across files, as a concrete scenario".into(),
+        "- advice: the concrete fix or check to do before committing".into(),
+        "- blocks: the keys (like \"c3\") of EVERY change block involved, at least one".into(),
+        "A dimension with no real problem gets no finding: never pad, and never copy a per-block risk unless the cross-file view changes what it means or how serious it is.".into(),
+        "Then the whole change: verdict is one sentence telling the developer whether to commit now or what to settle first; overview is 2-3 sentences on what the change does across files.".into(),
+        "Put code in backticks; you may mark 1-2 key words per sentence with **bold**; no HTML tags.".into(),
         lang_rule(lang).into(),
-        "Reply with JSON only: {\"top\":[{\"block\":\"c2\",\"level\":\"high\",\"text\":\"\"}]}".into(),
+        "Reply with JSON only, no prose outside the JSON:".into(),
+        "{\"verdict\":\"\",\"overview\":\"\",\"findings\":[{\"level\":\"medium\",\"dimension\":\"flow\",\"title\":\"\",\"impact\":\"\",\"advice\":\"\",\"blocks\":[\"c1\",\"c4\"]}]}".into(),
     ]
     .join("\n")
 }
 
-/// 全量分析的要点：每块一行标题加风险
-pub fn summary_user(items: &[(String, String, Analysis)]) -> String {
-    items
-        .iter()
-        .map(|(key, path, a)| {
-            let risks: Vec<String> = a.risks.iter().map(|r| format!("  - [{}] {}", r.level.key(), r.text)).collect();
-            format!("[{key}] {path}: {}\n{}", a.title, if risks.is_empty() { "  - (no risks)".to_owned() } else { risks.join("\n") })
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// 全局深度审查里的一个文件：已分析的块和它们的评注，加上全文概览
+pub struct ReviewFile {
+    pub path: String,
+    pub status: char,
+    pub old_path: Option<String>,
+    /// 全文修改概览；没有时为空
+    pub summary: String,
+    pub blocks: Vec<(Block, Analysis)>,
 }
 
-/// `keys`：要点里的块号 → (路径, 指纹)
-pub fn parse_summary(reply: &str, keys: &HashMap<String, (String, String)>, max: usize) -> Result<Vec<TopItem>> {
-    let v = extract_json(reply)?;
-    let mut out = Vec::new();
-    for it in v["top"].as_array().cloned().unwrap_or_default() {
-        let key = s(&it["block"]).trim_matches(['[', ']']).to_owned();
-        let text = s(&it["text"]);
-        if let (Some((path, fp)), false) = (keys.get(&key), text.is_empty()) {
-            out.push(TopItem { path: path.clone(), fingerprint: fp.clone(), level: Risk::parse(&s(&it["level"])), text });
-        }
-        if out.len() >= max {
-            break;
+/// 全局深度审查里块号（c1、c2……）按文件、块的顺序编
+fn review_keys(files: &[ReviewFile]) -> impl Iterator<Item = (String, &ReviewFile, &Block, &Analysis)> {
+    files.iter().flat_map(|f| f.blocks.iter().map(move |(b, a)| (f, b, a))).enumerate().map(|(i, (f, b, a))| (format!("c{}", i + 1), f, b, a))
+}
+
+/// 全局深度审查的输入：修改背景、规范摘要、各文件的概览和每块的评注；块的原文按风险从重到轻放，放满 `MAX_REVIEW_DIFF_BYTES` 为止。
+/// `pending`：范围里改了、还没分析的文件，只列路径，免得模型以为它们没改
+pub fn review_user(files: &[ReviewFile], pending: &[String], background: &str, conventions: &str) -> String {
+    let mut by_risk: Vec<(String, &Block, Option<Risk>)> = review_keys(files).map(|(key, _, b, a)| (key, b, a.risk())).collect();
+    by_risk.sort_by_key(|(_, _, r)| r.unwrap_or(Risk::Low));
+    let mut budget = MAX_REVIEW_DIFF_BYTES;
+    let mut with_diff = HashSet::new();
+    for (key, b, _) in by_risk {
+        let size: usize = b.lines.iter().take(MAX_BLOCK_LINES).map(|l| l.len() + 1).sum();
+        if size <= budget {
+            budget -= size;
+            with_diff.insert(key);
         }
     }
-    Ok(out)
+    let mut out = vec![background_line(background), String::new()];
+    conventions_lines(&mut out, conventions);
+    if !pending.is_empty() {
+        out.push("Also changed in this scope but not reviewed yet (not included below):".into());
+        out.extend(pending.iter().map(|p| format!("- {p}")));
+        out.push(String::new());
+    }
+    let mut last = "";
+    for (key, f, b, a) in review_keys(files) {
+        if f.path != last {
+            last = &f.path;
+            out.push(format!("## File: {} ({})", f.path, status_word(f.status, f.old_path.as_deref())));
+            if !f.summary.is_empty() {
+                out.push(format!("File summary: {}", f.summary));
+            }
+            out.push(String::new());
+        }
+        out.push(format!("### Block {key} ({}): {}", b.range(), a.title));
+        for w in &a.why {
+            out.push(format!("- why: {w}"));
+        }
+        for r in &a.risks {
+            out.push(format!("- risk [{}]: {}", r.level.key(), r.text));
+        }
+        if with_diff.contains(&key) {
+            block_lines(&mut out, b);
+        } else {
+            out.push("(diff not shown: too much text in this scope)".into());
+        }
+        out.push(String::new());
+    }
+    out.join("\n")
+}
+
+/// 回复里的块号对回文件和指纹；对不上的块号丢掉。整体结论和发现都没有时算回复格式不对
+pub fn parse_review(reply: &str, files: &[ReviewFile]) -> Result<GlobalReview> {
+    let v = extract_json(reply)?;
+    let keys: HashMap<String, Place> = review_keys(files).map(|(key, f, b, _)| (key, Place { path: f.path.clone(), fingerprint: b.fingerprint.clone() })).collect();
+    let mut findings = Vec::new();
+    for it in v["findings"].as_array().cloned().unwrap_or_default() {
+        let (title, impact) = (s(&it["title"]), s(&it["impact"]));
+        if title.is_empty() && impact.is_empty() {
+            continue;
+        }
+        let mut places: Vec<Place> = Vec::new();
+        for key in list(&it["blocks"]) {
+            if let Some(p) = keys.get(key.trim_matches(['[', ']'])).filter(|p| !places.contains(p)) {
+                places.push(p.clone());
+            }
+        }
+        findings.push(Finding { level: Risk::parse(&s(&it["level"])), dimension: Dimension::parse(&s(&it["dimension"])), title, impact, advice: s(&it["advice"]), places });
+    }
+    let review = GlobalReview { verdict: s(&v["verdict"]), overview: s(&v["overview"]), findings };
+    if review.verdict.is_empty() && review.overview.is_empty() && review.findings.is_empty() {
+        return Err(format!("PR_AI_BAD_REPLY: {}", reply.chars().take(160).collect::<String>()));
+    }
+    Ok(review)
 }
 
 /// 仓库里的规范来源：格式化 / lint 配置原文（小文件）、规则和技能文件（路径 + 截断的内容），以及它们整体的哈希
@@ -384,13 +472,6 @@ mod tests {
     }
 
     #[test]
-    fn summary_maps_keys_back() {
-        let keys = HashMap::from([("c1".to_owned(), ("a.rs".to_owned(), "fp1".to_owned()))]);
-        let top = parse_summary(r#"{"top":[{"block":"[c1]","level":"contract","text":"t"},{"block":"c9","text":"x"}]}"#, &keys, 5).unwrap();
-        assert_eq!(top, vec![TopItem { path: "a.rs".into(), fingerprint: "fp1".into(), level: Risk::Contract, text: "t".into() }]);
-    }
-
-    #[test]
     fn memory_and_reviewed_blocks_go_into_the_prompt() {
         let b = Block::new("a.rs", "@@ -1,1 +1,1 @@".into(), vec!["-x".into(), "+y".into()]);
         let file = FileInput { path: "a.rs", status: 'M', old_path: None, blocks: vec![("b1".into(), &b)], reviewed: vec!["cached title".into()] };
@@ -401,5 +482,51 @@ mod tests {
         assert!(text.contains("use tabs"));
         assert!(text.contains("Already-reviewed blocks of this file (unchanged, not shown; count them in fileSummary only):\n- cached title"));
         assert!(text.contains("### Block b1\n@@ -1,1 +1,1 @@\n-x\n+y"));
+    }
+
+    fn review_files() -> Vec<ReviewFile> {
+        let risky = Analysis { title: "save format".into(), risks: vec![RiskItem { level: Risk::High, text: "old saves".into() }], ..Default::default() };
+        let plain = Analysis { title: "rename".into(), why: vec!["clearer".into()], ..Default::default() };
+        let big = Block::new("a.rs", "@@ -1 +1,2 @@".into(), vec![format!("+{}", "x".repeat(MAX_REVIEW_DIFF_BYTES))]);
+        let small = Block::new("a.rs", "@@ -9 +9 @@".into(), vec!["-old".into(), "+new".into()]);
+        let saver = Block::new("b.rs", "@@ -3 +3 @@".into(), vec!["-v1".into(), "+v2".into()]);
+        vec![
+            ReviewFile { path: "a.rs".into(), status: 'M', old_path: None, summary: "renames `x`".into(), blocks: vec![(big, plain.clone()), (small, plain)] },
+            ReviewFile { path: "b.rs".into(), status: 'R', old_path: Some("old.rs".into()), summary: String::new(), blocks: vec![(saver, risky)] },
+        ]
+    }
+
+    #[test]
+    fn review_prompt_puts_risky_diffs_first_and_lists_pending_files() {
+        let files = review_files();
+        let text = review_user(&files, &["c.rs".to_owned()], "move saves", "- tabs");
+        assert!(text.contains("Developer background note: move saves"));
+        assert!(text.contains("- tabs"));
+        assert!(text.contains("not reviewed yet (not included below):\n- c.rs"));
+        assert!(text.contains("## File: a.rs (modified)\nFile summary: renames `x`"));
+        assert!(text.contains("## File: b.rs (renamed from old.rs)"));
+        // 块号按文件、块的顺序编；原文按风险从重到轻放：b.rs 的高风险块先放，a.rs 的大块放不下
+        assert!(text.contains("### Block c1 (L1): rename\n- why: clearer\n(diff not shown"));
+        assert!(text.contains("### Block c2 (L9): rename\n- why: clearer\n@@ -9 +9 @@\n-old\n+new"));
+        assert!(text.contains("### Block c3 (L3): save format\n- risk [high]: old saves\n@@ -3 +3 @@"));
+    }
+
+    #[test]
+    fn review_maps_block_keys_back_and_rejects_empty_replies() {
+        let files = review_files();
+        let reply = r#"{"verdict":"先别提交","overview":"o","findings":[
+            {"level":"high","dimension":"contract","title":"旧存档读不出","impact":"i","advice":"a","blocks":["c3","[c1]","c3","c9"]},
+            {"level":"中","dimension":"测试","title":"t","blocks":"c2"},
+            {"level":"low","dimension":"flow","blocks":["c1"]},
+            {"level":"low","dimension":"??","impact":"no place","blocks":["c42"]}]}"#;
+        let r = parse_review(reply, &files).unwrap();
+        assert_eq!((r.verdict.as_str(), r.overview.as_str(), r.findings.len()), ("先别提交", "o", 3));
+        let place = |path: &str, i: usize| Place { path: path.into(), fingerprint: files.iter().find(|f| f.path == path).unwrap().blocks[i].0.fingerprint.clone() };
+        assert_eq!(r.findings[0], Finding { level: Risk::High, dimension: Dimension::Contract, title: "旧存档读不出".into(), impact: "i".into(), advice: "a".into(), places: vec![place("b.rs", 0), place("a.rs", 0)] });
+        assert_eq!((r.findings[1].level, r.findings[1].dimension, r.findings[1].places.clone()), (Risk::Medium, Dimension::Tests, vec![place("a.rs", 1)]));
+        // 块号都对不上的发现照样留着，只是没有位置
+        assert_eq!((r.findings[2].dimension, r.findings[2].places.len()), (Dimension::Flow, 0));
+        assert!(parse_review(r#"{"verdict":"","findings":[]}"#, &files).is_err());
+        assert!(parse_review(r#"{"verdict":"可以提交","findings":[]}"#, &files).unwrap().findings.is_empty());
     }
 }

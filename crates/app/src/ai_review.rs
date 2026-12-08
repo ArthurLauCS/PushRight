@@ -17,10 +17,10 @@ use crate::time::fmt_time;
 use crate::ui::{btn, sep};
 use engine::ai::backend::{failure, Client, Config, Failure, Failures, Provider, MAX_FILE_FAILURES};
 use engine::ai::ignore::{self, Ignore};
-use engine::ai::prompt::{self, FileInput, Lang, Memory};
+use engine::ai::prompt::{self, FileInput, Lang, Memory, ReviewFile};
 use engine::ai::scope::{self, Block, Kind, Resolved, Scope, ScopeFile};
 use engine::ai::store::{self, CachedBlock, Conventions, Entry, EntryFile, MarkStatus, Store};
-use engine::ai::{export, now, Analysis, Risk, TopItem};
+use engine::ai::{export, now, Analysis, Dimension, Finding, GlobalReview, Risk, TopItem};
 use gpui::prelude::*;
 use gpui::{div, px, relative, uniform_list, AnyElement, AnyView, App, Context, Entity, FontWeight, Hsla, ScrollHandle, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window};
 use gpui_component::checkbox::Checkbox;
@@ -34,8 +34,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// 全局要点最多几条
-const TOP_MAX: usize = 8;
 /// 禅模式下 AI 审查栏最宽这么多，多出来的宽度给 diff
 const ZEN_PANEL_MAX: f32 = 560.;
 
@@ -95,7 +93,7 @@ fn dot(color: Hsla, hollow: bool) -> gpui::Div {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     File,
-    Top,
+    Review,
     History,
     /// 看历史里的一条（按记录时间找：历史满了删掉最旧的一条时下标会变）
     Entry(i64),
@@ -150,14 +148,14 @@ impl Outcome {
 enum Phase {
     Conventions,
     Files,
-    Summary,
+    Review,
 }
 
 /// 正在跑的一轮分析
 struct Run {
     queue: VecDeque<String>,
     current: Option<String>,
-    /// 全量分析：跑完总结全局要点，记一条全量历史；否则每个文件各记一条单文件历史
+    /// 全量分析或仅重跑全局审查：跑完做全局深度审查，记一条全量历史；否则每个文件各记一条单文件历史
     whole: bool,
     /// 这些文件忽略缓存
     forced: HashSet<String>,
@@ -167,13 +165,13 @@ struct Run {
     failed: usize,
     phase: Phase,
     cancel: Arc<AtomicBool>,
-    /// 开始时的范围两端：跑的过程中范围变了（提交、切分支），全量历史和要点就不记
+    /// 开始时的范围两端：跑的过程中范围变了（提交、切分支），全量历史和全局深度审查就不记
     resolved: Resolved,
-    /// 开始时生效的忽略规则：命中的文件不进全量历史和要点（中途单独分析的也一样）
+    /// 开始时生效的忽略规则：命中的文件不进全量历史和全局深度审查（中途单独分析的也一样）
     ignore: Ignore,
-    /// 全量分析攒着的快照，和这一轮总结出的要点（总结失败或被停下时没有）
+    /// 全量分析攒着的快照，和这一轮的全局深度审查（审查失败或被停下时没有）
     entry: Entry,
-    top: Option<Vec<TopItem>>,
+    review: Option<GlobalReview>,
     _task: Task<()>,
 }
 
@@ -274,20 +272,38 @@ fn conventions(root: PathBuf, store: Arc<Mutex<Store>>, client: Arc<Mutex<Client
     Ok(text)
 }
 
-/// 全量分析后的全局要点
-fn summarize(items: Vec<(String, String, Analysis)>, client: Arc<Mutex<Client>>, cancel: Arc<AtomicBool>, lang: Lang) -> engine::Result<Vec<TopItem>> {
-    if items.is_empty() {
-        return Ok(Vec::new());
+/// 全局深度审查要的东西：范围里已分析的文件（被忽略的除外）、改了还没分析的文件
+struct ReviewInput {
+    files: Vec<ReviewFile>,
+    pending: Vec<String>,
+    background: String,
+    conventions: String,
+}
+
+/// 全局深度审查：一次请求，范围里没有已分析的块时没有结果
+fn deep_review(input: ReviewInput, client: Arc<Mutex<Client>>, cancel: Arc<AtomicBool>, lang: Lang) -> engine::Result<Option<GlobalReview>> {
+    if input.files.is_empty() {
+        return Ok(None);
     }
-    let keys: HashMap<String, (String, String)> = items.iter().enumerate().map(|(i, (path, fp, _))| (format!("c{}", i + 1), (path.clone(), fp.clone()))).collect();
-    let listed: Vec<(String, String, Analysis)> = items.into_iter().enumerate().map(|(i, (path, _, a))| (format!("c{}", i + 1), path, a)).collect();
-    let reply = client.lock().unwrap().complete(&prompt::summary_system(lang, TOP_MAX), &prompt::summary_user(&listed), &cancel)?;
-    prompt::parse_summary(&reply, &keys, TOP_MAX)
+    let user = prompt::review_user(&input.files, &input.pending, &input.background, &input.conventions);
+    let reply = client.lock().unwrap().complete(&prompt::review_system(lang), &user, &cancel)?;
+    prompt::parse_review(&reply, &input.files).map(Some)
 }
 
 /// 范围里有没有全量分析要跑的文件：有改动块（二进制、太大的没有）、也没被忽略
 fn any_to_analyze(files: &[ScopeFile], ignore: &Ignore) -> bool {
     files.iter().any(|f| !f.blocks.is_empty() && !ignore.matches(&f.path))
+}
+
+/// 一轮全量（或仅重跑全局审查）记不记历史：分析出了新的块，或做成了全局深度审查。
+/// 都没有（全命中缓存、审查失败或被停下）时不记，这个范围上一次的审查结果照常显示
+fn worth_recording(e: &Entry) -> bool {
+    e.review.is_some() || e.updated + e.fresh > 0
+}
+
+/// 能不能仅重跑全局审查：没被忽略的文件里至少有一块分析过
+fn any_analyzed(files: &[ScopeFile], ignore: &Ignore, store: &Store) -> bool {
+    files.iter().any(|f| !ignore.matches(&f.path) && f.blocks.iter().any(|b| store.analysis(&b.fingerprint).is_some()))
 }
 
 /// 命中忽略规则的文件标不标「已忽略」（文件树的标记、右栏的提示）：还没分析过的标；分析过的（风险、复核标记）、
@@ -326,7 +342,7 @@ pub struct AiReview {
     diff: Entity<DiffView>,
     diff_request: usize,
     diff_error: String,
-    /// diff 读完后要定位的行（点了别的文件的要点）
+    /// diff 读完后要定位的行（点了别的文件的发现位置）
     pending_reveal: Option<(Option<u32>, Option<u32>)>,
     /// 右栏里点中的块
     active: Option<String>,
@@ -337,9 +353,10 @@ pub struct AiReview {
     tab: Tab,
     run: Option<Run>,
     outcomes: HashMap<String, Outcome>,
-    /// 这个范围最近一次全量分析的要点
-    top: Vec<TopItem>,
-    top_error: String,
+    /// 这个范围最近一次全量记录的全局深度审查；那条记录是全局深度审查之前记的旧格式时，改放它的要点
+    review: Option<GlobalReview>,
+    legacy_top: Vec<TopItem>,
+    review_error: String,
     /// 本页的提示（导出成功、整轮停下的原因）
     message: String,
     show_files: bool,
@@ -419,8 +436,9 @@ impl AiReview {
             tab: Tab::File,
             run: None,
             outcomes: HashMap::new(),
-            top: Vec::new(),
-            top_error: String::new(),
+            review: None,
+            legacy_top: Vec::new(),
+            review_error: String::new(),
             message: String::new(),
             show_files: true,
             show_panel: true,
@@ -471,7 +489,7 @@ impl AiReview {
         self.change_scope(Scope { target: value, ..self.scope.clone() }, cx);
     }
 
-    /// 换范围：改动的两端变了就停掉正在跑的一轮（它的文件和要点属于旧范围）再重读，返回 true；工作区范围换目标分支不影响
+    /// 换范围：改动的两端变了就停掉正在跑的一轮（它的文件和全局深度审查属于旧范围）再重读，返回 true；工作区范围换目标分支不影响
     fn change_scope(&mut self, scope: Scope, cx: &mut Context<Self>) -> bool {
         let same_range = scope == self.scope || (scope.kind == Kind::Worktree && self.scope.kind == Kind::Worktree);
         self.scope = scope;
@@ -521,7 +539,7 @@ impl AiReview {
                         }
                         if changed {
                             this.outcomes.clear();
-                            this.load_top();
+                            this.load_review();
                         }
                         this.load_diff(cx);
                     }
@@ -540,11 +558,13 @@ impl AiReview {
         cx.notify();
     }
 
-    /// 这个范围最近一次全量分析留下的要点
-    fn load_top(&mut self) {
-        self.top_error.clear();
-        let Some(r) = self.resolved.clone() else { return self.top.clear() };
-        self.top = self.store.lock().unwrap().top(&self.slot(), &r.left, r.right.as_deref());
+    /// 这个范围最近一次全量记录留下的全局深度审查（旧格式的记录是要点）
+    fn load_review(&mut self) {
+        self.review_error.clear();
+        let s = self.store.lock().unwrap();
+        let whole = self.resolved.as_ref().and_then(|r| s.whole(&self.slot(), &r.left, r.right.as_deref()));
+        self.review = whole.and_then(|e| e.review.clone());
+        self.legacy_top = whole.filter(|e| e.review.is_none()).map(|e| e.top.clone()).unwrap_or_default();
     }
 
     fn file(&self, path: &str) -> Option<&ScopeFile> {
@@ -621,7 +641,7 @@ impl AiReview {
         .detach();
     }
 
-    /// 点评注卡片或要点：切到那个文件，diff 滚到那一块
+    /// 点评注卡片或发现的位置：切到那个文件，diff 滚到那一块
     fn reveal(&mut self, path: String, block: &Block, cx: &mut Context<Self>) {
         self.active = Some(block.fingerprint.clone());
         let at = block.first_change();
@@ -683,7 +703,7 @@ impl AiReview {
     /// 全量分析：全部块都命中缓存的文件、命中忽略规则的文件不进队列，正在看的文件排第一
     fn analyze_all(&mut self, force: bool, cx: &mut Context<Self>) {
         let ignore = self.ignore(cx);
-        // 没有要跑的文件时按钮是停用的；这里再挡一次，不为空范围白发规范摘要的请求、清掉现有的要点
+        // 没有要跑的文件时按钮是停用的；这里再挡一次，不为空范围白发规范摘要的请求
         if self.run.is_some() || !any_to_analyze(&self.files, &ignore) {
             return;
         }
@@ -697,8 +717,18 @@ impl AiReview {
             }
         }
         let forced = if force { queue.iter().cloned().collect() } else { HashSet::new() };
-        self.tab = Tab::Top;
+        self.tab = Tab::Review;
         self.start(queue, true, forced, cx);
+    }
+
+    /// 仅重跑全局审查：不分析文件，拿范围里已分析的块（被忽略的文件除外）重新做全局深度审查，记一条全量历史
+    fn review_again(&mut self, cx: &mut Context<Self>) {
+        let ignore = self.ignore(cx);
+        if self.run.is_some() || !any_analyzed(&self.files, &ignore, &self.store.lock().unwrap()) {
+            return;
+        }
+        self.tab = Tab::Review;
+        self.start(VecDeque::new(), true, HashSet::new(), cx);
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -712,7 +742,7 @@ impl AiReview {
         let Some(r) = self.resolved.clone() else { return };
         self.message.clear();
         if whole {
-            self.top_error.clear();
+            self.review_error.clear();
         }
         let p = prefs(cx);
         let key = p.backend.credential().and_then(crate::credential::load).unwrap_or_default();
@@ -769,25 +799,26 @@ impl AiReview {
                         return;
                     }
                 }
-                let Ok(items) = this.update(cx, |this, cx| this.summary_items(cx)) else { return };
-                if let Some(items) = items {
-                    let top = cx.background_spawn({
+                let Ok(input) = this.update(cx, |this, cx| this.review_input(background, conventions_text, cx)) else { return };
+                if let Some(input) = input {
+                    let review = cx.background_spawn({
                         let (client, cancel) = (client.clone(), cancel.clone());
-                        async move { summarize(items, client, cancel, lang) }
+                        async move { deep_review(input, client, cancel, lang) }
                     });
-                    let top = top.await;
+                    let review = review.await;
                     let _ = this.update(cx, |this, _| {
                         let Some(run) = this.run.as_mut() else { return };
-                        // 总结期间范围变了（提交、切分支）：要点只进这一轮的历史，不盖掉新范围的
+                        // 审查期间范围变了（提交、切分支）：结果只进这一轮的历史，不盖掉新范围的
                         let shown = this.resolved.as_ref() == Some(&run.resolved);
-                        match top {
-                            Ok(top) => {
+                        match review {
+                            Ok(review) => {
                                 if shown {
-                                    this.top = top.clone();
+                                    this.review = review.clone();
+                                    this.legacy_top.clear();
                                 }
-                                run.top = Some(top);
+                                run.review = review;
                             }
-                            Err(e) if shown && e != "PR_AI_CANCELLED" => this.top_error = e,
+                            Err(e) if shown && e != "PR_AI_CANCELLED" => this.review_error = e,
                             Err(_) => {}
                         }
                     });
@@ -795,7 +826,7 @@ impl AiReview {
                 let _ = this.update(cx, |this, cx| this.finish(None, cx));
             }
         });
-        self.run = Some(Run { queue, current: None, whole, forced, done: 0, total, failed: 0, phase: Phase::Conventions, cancel, resolved: r, ignore, entry, top: None, _task: task });
+        self.run = Some(Run { queue, current: None, whole, forced, done: 0, total, failed: 0, phase: Phase::Conventions, cancel, resolved: r, ignore, entry, review: None, _task: task });
         cx.notify();
     }
 
@@ -838,7 +869,7 @@ impl AiReview {
                 run.entry.updated += o.updated;
                 run.entry.fresh += o.fresh;
             } else {
-                let entry = Entry { at: o.at, whole: false, files: vec![EntryFile { path: path.clone(), blocks }], reused: o.reused, updated: o.updated, fresh: o.fresh, top: Vec::new(), ..run.entry.clone() };
+                let entry = Entry { at: o.at, whole: false, files: vec![EntryFile { path: path.clone(), blocks }], reused: o.reused, updated: o.updated, fresh: o.fresh, ..run.entry.clone() };
                 let mut s = self.store.lock().unwrap();
                 s.record(entry);
                 let _ = s.save();
@@ -848,17 +879,28 @@ impl AiReview {
         cx.notify();
     }
 
-    /// 全量分析跑完、没被停下、范围也没变：范围里所有已分析的块（被忽略的文件除外）拿去总结；否则返回 None
-    fn summary_items(&mut self, cx: &mut Context<Self>) -> Option<Vec<(String, String, Analysis)>> {
+    /// 全量分析（或仅重跑全局审查）跑完、没被停下、范围也没变：范围里所有已分析的块（被忽略的文件除外）连同全文概览拿去做全局深度审查，
+    /// 有改动块却一块都没分析的文件只列路径；否则返回 None
+    fn review_input(&mut self, background: String, conventions: String, cx: &mut Context<Self>) -> Option<ReviewInput> {
         let run = self.run.as_mut()?;
         if !run.whole || run.cancel.load(Ordering::Relaxed) || self.resolved.as_ref() != Some(&run.resolved) {
             return None;
         }
-        run.phase = Phase::Summary;
+        run.phase = Phase::Review;
         let ignore = run.ignore.clone();
         cx.notify();
         let s = self.store.lock().unwrap();
-        Some(self.files.iter().filter(|f| !ignore.matches(&f.path)).flat_map(|f| f.blocks.iter().filter_map(|b| s.analysis(&b.fingerprint).map(|a| (f.path.clone(), b.fingerprint.clone(), a.clone())))).collect())
+        let (mut files, mut pending) = (Vec::new(), Vec::new());
+        for f in self.files.iter().filter(|f| !f.blocks.is_empty() && !ignore.matches(&f.path)) {
+            let blocks: Vec<(Block, Analysis)> = f.blocks.iter().filter_map(|b| s.analysis(&b.fingerprint).map(|a| (b.clone(), a.clone()))).collect();
+            if blocks.is_empty() {
+                pending.push(f.path.clone());
+                continue;
+            }
+            let summary = s.summary(f.blocks.iter().map(|b| &b.fingerprint)).unwrap_or_default().to_owned();
+            files.push(ReviewFile { path: f.path.clone(), status: f.status, old_path: f.old_path.clone(), summary, blocks });
+        }
+        Some(ReviewInput { files, pending, background, conventions })
     }
 
     /// 一轮结束（跑完、被停下或后端出错）：全量分析记一条历史，范围里没跑到的全命中文件也算进去（被忽略的除外）
@@ -891,14 +933,14 @@ impl AiReview {
                     }
                 }
             }
-            if !entry.files.is_empty() {
-                entry.top = run.top.take().unwrap_or_default();
+            entry.review = run.review.take();
+            if worth_recording(&entry) {
                 entry.at = now();
                 s.record(entry);
                 let _ = s.save();
             }
         }
-        // 总结要点时又点了「单文件分析」：这一轮收完接着分析它们
+        // 全局深度审查时又点了「单文件分析」：这一轮收完接着分析它们
         let pending = std::mem::take(&mut run.queue);
         if error.is_none() && !cancelled && !pending.is_empty() {
             let forced = pending.iter().filter(|p| run.forced.contains(*p)).cloned().collect();
@@ -937,7 +979,7 @@ impl AiReview {
 
     /// 写 .ai-review/current.md；`announce` 时在页面上提示写到了哪里
     fn export(&mut self, announce: bool, cx: &mut Context<Self>) {
-        let text = export::render(&self.store.lock().unwrap(), &self.files, &self.scope_label(cx), lang(cx));
+        let text = export::render(&self.store.lock().unwrap(), &self.files, &self.scope_label(cx), self.review.as_ref(), lang(cx));
         let session = self.session.clone();
         git::bg(cx, move || export::write(&session.repo, &text), move |this, r, cx| {
             match r {
@@ -1497,13 +1539,14 @@ impl AiReview {
         out
     }
 
-    fn render_top_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_review_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = palette(cx).clone();
         let a = ai(cx);
         let mut out: Vec<AnyElement> = Vec::new();
         let busy = self.run.is_some();
         let ignore = self.ignore(cx);
         let can_all = any_to_analyze(&self.files, &ignore);
+        let can_review = any_analyzed(&self.files, &ignore, &self.store.lock().unwrap());
         out.push(
             div()
                 .flex()
@@ -1513,21 +1556,26 @@ impl AiReview {
                 .py(px(8.))
                 .child(btn("ai-all").primary().text(a.analyze_all).tip(a.analyze_all_tip).disabled(busy || !can_all).on_click(cx.listener(|this, _, _, cx| this.analyze_all(false, cx))))
                 .child(btn("ai-all-force").text(a.force_all).tip(a.force_all_tip).disabled(busy || !can_all).on_click(cx.listener(|this, _, _, cx| this.analyze_all(true, cx))))
+                .child(btn("ai-review-again").text(a.review_again).tip(a.review_again_tip).disabled(busy || !can_review).on_click(cx.listener(|this, _, _, cx| this.review_again(cx))))
                 .into_any_element(),
         );
         if !can_all && self.files.iter().any(|f| ignore.matches(&f.path)) {
             out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.muted).child(a.ignore_all).into_any_element());
         }
-        if !self.top_error.is_empty() {
-            out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.red).child(format!("{}: {}", a.top_failed, error_text(cx, &self.top_error))).into_any_element());
+        if !self.review_error.is_empty() {
+            out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.red).child(format!("{}: {}", a.review_failed, error_text(cx, &self.review_error))).into_any_element());
         }
-        if self.top.is_empty() {
+        if let Some(review) = self.review.clone() {
+            out.extend(self.review_rows(&review, cx));
+            return out;
+        }
+        if self.legacy_top.is_empty() {
             if self.run.as_ref().is_none_or(|r| !r.whole) {
-                out.push(div().px(px(12.)).text_size(FS_SM).text_color(p.muted).child(a.top_empty).into_any_element());
+                out.push(div().px(px(12.)).text_size(FS_SM).text_color(p.muted).child(a.review_empty).into_any_element());
             }
             return out;
         }
-        for (i, item) in self.top.clone().into_iter().enumerate() {
+        for (i, item) in self.legacy_top.clone().into_iter().enumerate() {
             let block = self.file(&item.path).and_then(|f| f.blocks.iter().find(|b| b.fingerprint == item.fingerprint)).cloned();
             let path = item.path.clone();
             out.push(
@@ -1559,6 +1607,82 @@ impl AiReview {
                     .child(div().min_w_0().font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(item.text.clone()))
                     .into_any_element(),
             );
+        }
+        out
+    }
+
+    /// 一次全局深度审查：整体结论、跨文件概括、风险计数，再按五个维度列发现；位置芯片点了切到那个文件、diff 滚到那一块
+    fn review_rows(&mut self, review: &GlobalReview, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = palette(cx).clone();
+        let a = ai(cx);
+        let level = review.level();
+        let (risks, dims) = review.counts();
+        let mut out: Vec<AnyElement> = Vec::new();
+        out.push(
+            div()
+                .flex()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(p.border)
+                .child(div().flex().flex_none().items_center().h(px(20.)).child(dot(risk_color(&p, level), level.is_none()).rounded(px(4.))))
+                .child(div().flex_1().min_w_0().font_family(PROSE).text_size(FS_MD).font_weight(FontWeight::SEMIBOLD).line_height(relative(LH_BODY)).child(plain(&review.verdict)))
+                .into_any_element(),
+        );
+        if !review.overview.is_empty() {
+            out.push(div().px(px(12.)).pb(px(8.)).font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(plain(&review.overview)).into_any_element());
+        }
+        let mut counts = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).pb(px(8.)).text_size(FS_SM);
+        for (k, n) in risks.iter().enumerate().filter(|(_, n)| **n > 0) {
+            counts = counts.child(div().flex().items_center().gap(px(4.)).child(dot(risk_color(&p, Some(Risk::ALL[k])), false).rounded(px(4.))).child(format!("{} {n}", a.levels_short[k])));
+        }
+        out.push(counts.into_any_element());
+        for d in Dimension::ALL {
+            let head = if dims[d.index()] == 0 { format!("{} · {}", a.dimensions[d.index()], a.dimension_clear) } else { format!("{} · {}", a.dimensions[d.index()], dims[d.index()]) };
+            out.push(div().px(px(12.)).py(px(6.)).border_t_1().border_color(p.border).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(head).into_any_element());
+            let mut findings: Vec<(usize, &Finding)> = review.findings.iter().enumerate().filter(|(_, f)| f.dimension == d).collect();
+            findings.sort_by_key(|(_, f)| f.level);
+            for (i, f) in findings {
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(12.))
+                    .pb(px(8.))
+                    .text_size(FS_SM)
+                    .child(div().flex().gap(px(8.)).child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(risk_color(&p, Some(f.level)), false).rounded(px(4.))).child(a.levels_short[f.level.index()])).child(div().flex_1().min_w_0().font_family(PROSE).font_weight(FontWeight::SEMIBOLD).child(plain(&f.title))));
+                if !f.impact.is_empty() {
+                    card = card.child(div().min_w_0().font_family(PROSE).line_height(relative(LH_BODY)).child(plain(&f.impact)));
+                }
+                if !f.advice.is_empty() {
+                    card = card.child(div().min_w_0().font_family(PROSE).line_height(relative(LH_BODY)).text_color(p.green).child((a.advice)(&plain(&f.advice))));
+                }
+                let mut chips = div().flex().flex_wrap().gap(px(4.));
+                for (j, place) in f.places.iter().enumerate() {
+                    let block = self.file(&place.path).and_then(|file| file.blocks.iter().find(|b| b.fingerprint == place.fingerprint)).cloned();
+                    let label = block.as_ref().map_or_else(|| place.path.clone(), |b| format!("{}:{}", place.path, b.range()));
+                    let path = place.path.clone();
+                    chips = chips.child(
+                        div()
+                            .id(("ai-place", i * 1000 + j))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .bg(alpha(p.hover, 0.6))
+                            .font_family(MONO)
+                            .text_color(if block.is_some() { p.text } else { p.muted })
+                            .child(label)
+                            .when(block.is_some(), |s| s.cursor_pointer().hover(|s| s.bg(p.hover)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(b) = &block {
+                                    this.tab = Tab::File;
+                                    this.reveal(path.clone(), b, cx);
+                                }
+                            })),
+                    );
+                }
+                out.push(card.child(chips).into_any_element());
+            }
         }
         out
     }
@@ -1655,6 +1779,10 @@ impl AiReview {
         if !e.background.is_empty() {
             out.push(div().px(px(12.)).pb(px(8.)).font_family(PROSE).text_size(FS_SM).text_color(p.muted).child((a.background_line)(&e.background)).into_any_element());
         }
+        if let Some(review) = &e.review {
+            out.extend(self.review_rows(review, cx));
+        }
+        // 全局深度审查之前记的全量历史只有要点
         for item in &e.top {
             out.push(
                 div()
@@ -1691,7 +1819,7 @@ impl AiReview {
         let a = ai(cx);
         let tab = self.tab;
         let mut tabs = div().flex().flex_none().items_center().gap(px(2.)).px(px(8.)).py(px(6.)).border_b_1().border_color(p.border);
-        for (i, (label, which)) in [(a.tab_file, Tab::File), (a.tab_top, Tab::Top)].into_iter().enumerate() {
+        for (i, (label, which)) in [(a.tab_file, Tab::File), (a.tab_review, Tab::Review)].into_iter().enumerate() {
             tabs = tabs.child(btn(("ai-tab", i)).small().text(label).on(tab == which).on_click(cx.listener(move |this, _, _, cx| {
                 this.tab = which;
                 cx.notify();
@@ -1702,7 +1830,7 @@ impl AiReview {
             let text = match run.phase {
                 Phase::Conventions => a.conventions.to_owned(),
                 Phase::Files => (a.progress)(run.done, run.total),
-                Phase::Summary => a.summarizing.to_owned(),
+                Phase::Review => a.reviewing.to_owned(),
             };
             tabs = tabs.child(div().flex_1().min_w_0().ml(px(8.)).truncate().text_size(FS_SM).text_color(p.muted).child(text)).child(btn("ai-stop").small().text(a.stop).disabled(run.cancel.load(Ordering::Relaxed)).on_click(cx.listener(|this, _, _, cx| this.stop(cx))));
         }
@@ -1712,7 +1840,7 @@ impl AiReview {
         }
         content.extend(match tab {
             Tab::File => self.render_file_tab(window, cx),
-            Tab::Top => self.render_top_tab(cx),
+            Tab::Review => self.render_review_tab(cx),
             Tab::History => self.render_history(cx),
             Tab::Entry(i) => self.render_entry(i, window, cx),
         });
@@ -1806,5 +1934,31 @@ mod tests {
         assert!(skip_after_save(&prefs(&["^fixtures/"], true), &new));
         assert!(!skip_after_save(&prefs(&["^fixtures/"], false), &new));
         assert!(!skip_after_save(&prefs(&["^fixtures/"], true), &[]));
+    }
+
+    /// 仅重跑全局审查要有一块分析过的、没被忽略的文件
+    #[test]
+    fn review_again_needs_an_analyzed_block_outside_ignored_files() {
+        let mut store = Store::open(std::env::temp_dir().join("pushright-ai-test-none.json"));
+        let (done, todo) = (Block::new("src/a.rs", "@@ -1 +1 @@".into(), vec!["+a".into()]), Block::new("src/a.rs", "@@ -5 +5 @@".into(), vec!["+b".into()]));
+        let partial = ScopeFile { path: "src/a.rs".into(), blocks: vec![done.clone(), todo], ..Default::default() };
+        let ignored = ScopeFile { path: "tests/a.rs".into(), blocks: vec![Block::new("tests/a.rs", "@@ -1 +1 @@".into(), vec!["+t".into()])], ..Default::default() };
+        let tests = rules(&["^tests/"]);
+        assert!(!any_analyzed(&[partial.clone(), ignored.clone()], &tests, &store));
+        store.put("tests/a.rs", &ignored.blocks[0], Analysis::default());
+        assert!(!any_analyzed(&[partial.clone(), ignored.clone()], &tests, &store));
+        assert!(any_analyzed(std::slice::from_ref(&ignored), &Ignore::default(), &store));
+        store.put("src/a.rs", &done, Analysis::default());
+        assert!(any_analyzed(&[partial, ignored], &tests, &store));
+    }
+
+    /// 全量这一轮既没分析出新块、也没做成审查（仅重跑失败或被停下）时不记历史，上一次的审查照常显示
+    #[test]
+    fn whole_runs_record_only_new_blocks_or_a_review() {
+        let files = vec![EntryFile { path: "a.rs".into(), blocks: vec!["fp".into()] }];
+        assert!(!worth_recording(&Entry { files: files.clone(), reused: 3, ..Default::default() }));
+        assert!(worth_recording(&Entry { files: files.clone(), reused: 2, fresh: 1, ..Default::default() }));
+        assert!(worth_recording(&Entry { files: files.clone(), updated: 1, ..Default::default() }));
+        assert!(worth_recording(&Entry { files, review: Some(GlobalReview::default()), ..Default::default() }));
     }
 }

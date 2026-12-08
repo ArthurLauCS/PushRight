@@ -5,10 +5,10 @@
 //!   格子见 `slot`：工作区那次的结论不带进分支对比，一个工作树的结论也不带进另一个工作树
 //! - 人工标记：每块「已审核 / 需 AI 复核」和一句批注
 //! - 仓库规范摘要：规范文件的哈希变了就重新提炼
-//! - 审查历史：最近 30 次；超过 14 天没用到、也没有历史或记忆引用的块自动清掉，没有引用的文件概览也清掉
+//! - 审查历史：最近 30 次，全量那条带着全局深度审查；超过 14 天没用到、也没有历史或记忆引用的块自动清掉，没有引用的文件概览也清掉
 
 use super::scope::{Block, Kind, Scope};
-use super::{now, sha1, Analysis, Followup, TopItem};
+use super::{now, sha1, Analysis, Followup, GlobalReview, TopItem};
 use crate::{err, Repo, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -75,14 +75,18 @@ pub struct EntryFile {
 #[serde(default)]
 pub struct Entry {
     pub at: i64,
-    /// 全量分析（否则是单文件）
+    /// 全量分析或仅重跑全局审查（否则是单文件）
     pub whole: bool,
     pub scope: Scope,
-    /// 分析时文件记忆那一格（`slot`）：全局要点只给同一格看，另一个工作树停在同一个提交上时不拿这边的要点
+    /// 分析时文件记忆那一格（`slot`）：全局深度审查只给同一格看，另一个工作树停在同一个提交上时不拿这边的结果
     pub slot: String,
     pub left: String,
     pub right: Option<String>,
     pub files: Vec<EntryFile>,
+    /// 这一轮的全局深度审查（审查失败、被停下或单文件分析时没有）
+    pub review: Option<GlobalReview>,
+    /// 旧格式的全局要点：全局深度审查之前记下的全量历史才有，新记录不写
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub top: Vec<TopItem>,
     /// 直接用了缓存的块、带着上次记忆增量更新的块、第一次分析的块
     pub reused: usize,
@@ -276,9 +280,9 @@ impl Store {
         self.data.history.iter().rev().find_map(|e| e.files.iter().find(|f| f.path == path && f.blocks.iter().collect::<HashSet<_>>() != now_set).map(|f| (e, f)))
     }
 
-    /// 这一格、这两端最近一次全量分析的要点
-    pub fn top(&self, slot: &str, left: &str, right: Option<&str>) -> Vec<TopItem> {
-        self.data.history.iter().rev().find(|e| e.whole && e.slot == slot && e.left == left && e.right.as_deref() == right).map(|e| e.top.clone()).unwrap_or_default()
+    /// 这一格、这两端最近一次全量记录：全局深度审查（或旧格式的要点）从这里取
+    pub fn whole(&self, slot: &str, left: &str, right: Option<&str>) -> Option<&Entry> {
+        self.data.history.iter().rev().find(|e| e.whole && e.slot == slot && e.left == left && e.right.as_deref() == right)
     }
 
     /// 一次快照里四档风险各有几块
@@ -347,19 +351,24 @@ mod tests {
     }
 
     #[test]
-    fn top_points_stay_with_their_worktree() {
+    fn global_review_stays_with_its_worktree() {
         let mut s = Store::open(std::env::temp_dir().join("pushright-ai-test-none.json"));
-        let item = |t: &str| vec![TopItem { path: "f.rs".into(), text: t.into(), ..Default::default() }];
+        let review = |t: &str| Some(GlobalReview { verdict: t.into(), ..Default::default() });
+        let verdict = |e: Option<&Entry>| e.and_then(|e| e.review.as_ref()).map(|r| r.verdict.clone());
         // 两个工作树停在同一个提交 c1 上：主工作区做过一次全量分析
-        let whole = |slot: String, right: Option<&str>, t: &str| Entry { whole: true, slot, left: "c1".into(), right: right.map(Into::into), top: item(t), ..Default::default() };
+        let whole = |slot: String, right: Option<&str>, t: &str| Entry { whole: true, slot, left: "c1".into(), right: right.map(Into::into), review: review(t), ..Default::default() };
         s.record(whole(slot(Kind::Worktree, "main"), None, "main worktree"));
         s.record(whole(slot(Kind::Branch, "main"), Some("c2"), "branch"));
-        assert_eq!(s.top(&slot(Kind::Worktree, "main"), "c1", None), item("main worktree"));
-        assert!(s.top(&slot(Kind::Worktree, "linked"), "c1", None).is_empty());
-        assert!(s.top(&slot(Kind::BranchWorktree, "main"), "c1", None).is_empty());
+        assert_eq!(verdict(s.whole(&slot(Kind::Worktree, "main"), "c1", None)), Some("main worktree".into()));
+        assert!(s.whole(&slot(Kind::Worktree, "linked"), "c1", None).is_none());
+        assert!(s.whole(&slot(Kind::BranchWorktree, "main"), "c1", None).is_none());
         // 分支已提交只看提交，哪个工作树都一样
-        assert_eq!(s.top(&slot(Kind::Branch, "linked"), "c1", Some("c2")), item("branch"));
-        assert!(s.top(&slot(Kind::Branch, "linked"), "c1", Some("c3")).is_empty());
+        assert_eq!(verdict(s.whole(&slot(Kind::Branch, "linked"), "c1", Some("c2"))), Some("branch".into()));
+        assert!(s.whole(&slot(Kind::Branch, "linked"), "c1", Some("c3")).is_none());
+        // 仅重跑全局审查记的新一条盖过上一条；单文件记录不算
+        s.record(whole(slot(Kind::Worktree, "main"), None, "again"));
+        s.record(Entry { slot: slot(Kind::Worktree, "main"), left: "c1".into(), ..Default::default() });
+        assert_eq!(verdict(s.whole(&slot(Kind::Worktree, "main"), "c1", None)), Some("again".into()));
     }
 
     #[test]
@@ -385,6 +394,30 @@ mod tests {
         s.data.history.clear();
         s.prune(now());
         assert!(s.summary(&fps(&[&a, &b])).is_none());
+    }
+
+    #[test]
+    fn old_top_points_still_load_and_new_entries_do_not_write_them() {
+        let dir = std::env::temp_dir().join(format!("pushright-ai-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("repo.json");
+        // 全局深度审查之前的全量记录：只有 top，块里也没有概览
+        std::fs::write(&path, r#"{"blocks":{"fp":{"path":"f.rs","used":1}},"history":[{"at":5,"whole":true,"slot":"branch","left":"c1","right":"c2","files":[{"path":"f.rs","blocks":["fp"]}],"top":[{"path":"f.rs","fingerprint":"fp","level":"contract","text":"keep callers in sync"}]}]}"#).unwrap();
+        let mut s = Store::open(path.clone());
+        assert!(!path.with_extension("bad").exists());
+        let e = s.whole("branch", "c1", Some("c2")).unwrap();
+        assert!(e.review.is_none());
+        assert_eq!(e.top, vec![TopItem { path: "f.rs".into(), fingerprint: "fp".into(), level: crate::ai::Risk::Contract, text: "keep callers in sync".into() }]);
+        assert!(s.summary(&["fp".to_owned()]).is_none());
+        s.record(Entry { whole: true, slot: "branch".into(), left: "c1".into(), right: Some("c2".into()), review: Some(GlobalReview { verdict: "ok".into(), ..Default::default() }), ..Default::default() });
+        s.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("\"top\"").count(), 1);
+        let back = Store::open(path.clone());
+        assert_eq!(back.data.history.len(), 2);
+        assert_eq!(back.whole("branch", "c1", Some("c2")).and_then(|e| e.review.clone()).map(|r| r.verdict), Some("ok".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
