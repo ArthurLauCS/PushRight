@@ -16,6 +16,7 @@ use crate::theme::{alpha, palette, select_bar, Palette, DISPLAY, FS_MD, FS_SM, L
 use crate::time::fmt_time;
 use crate::ui::{btn, sep};
 use engine::ai::backend::{failure, Client, Config, Failure, Failures, Provider, MAX_FILE_FAILURES};
+use engine::ai::ignore::{self, Ignore};
 use engine::ai::prompt::{self, FileInput, Lang, Memory};
 use engine::ai::scope::{self, Block, Kind, Resolved, Scope, ScopeFile};
 use engine::ai::store::{self, CachedBlock, Conventions, Entry, EntryFile, MarkStatus, Store};
@@ -25,7 +26,7 @@ use gpui::{div, px, relative, uniform_list, AnyElement, AnyView, App, Context, E
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
-use gpui_component::Sizable;
+use gpui_component::{Disableable, Sizable};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -45,11 +46,15 @@ struct Prefs {
     backend: Config,
     /// 工作区范围把未跟踪的新文件一起分析
     untracked: bool,
+    /// 忽略规则：每行一条正则，保存时校验过（`ignore::parse`）
+    ignore: Vec<String>,
+    /// 页面上「忽略匹配文件」的开关：开着时全量分析跳过命中规则的文件
+    skip_ignored: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { backend: Config::default(), untracked: true }
+        Prefs { backend: Config::default(), untracked: true, ignore: Vec::new(), skip_ignored: false }
     }
 }
 
@@ -90,7 +95,7 @@ enum Tab {
     Entry(i64),
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 enum FileState {
     Skip,
     New,
@@ -108,6 +113,8 @@ struct FileItem {
     status: char,
     untracked: bool,
     state: FileState,
+    /// 开着「忽略匹配文件」、路径命中忽略规则
+    ignored: bool,
     /// 这一页上次分析它出错了（点「停止」打断的不算）：文件树里标「出错」，悬停看原因
     error: Option<String>,
 }
@@ -156,6 +163,8 @@ struct Run {
     cancel: Arc<AtomicBool>,
     /// 开始时的范围两端：跑的过程中范围变了（提交、切分支），全量历史和要点就不记
     resolved: Resolved,
+    /// 开始时生效的忽略规则：命中的文件不进全量历史和要点（中途单独分析的也一样）
+    ignore: Ignore,
     /// 全量分析攒着的快照，和这一轮总结出的要点（总结失败或被停下时没有）
     entry: Entry,
     top: Option<Vec<TopItem>>,
@@ -260,6 +269,30 @@ fn summarize(items: Vec<(String, String, Analysis)>, client: Arc<Mutex<Client>>,
     prompt::parse_summary(&reply, &keys, TOP_MAX)
 }
 
+/// 范围里有没有全量分析要跑的文件：有改动块（二进制、太大的没有）、也没被忽略
+fn any_to_analyze(files: &[ScopeFile], ignore: &Ignore) -> bool {
+    files.iter().any(|f| !f.blocks.is_empty() && !ignore.matches(&f.path))
+}
+
+/// 命中忽略规则的文件标不标「已忽略」（文件树的标记、右栏的提示）：还没分析过的标；分析过的（风险、复核标记）、
+/// 正在跑或排队的、这一页分析出错的照常显示。只分析了一部分块的文件平时也标「未分析」，算没分析过
+fn shows_ignored(state: &FileState, failed: bool) -> bool {
+    !failed && matches!(state, FileState::Skip | FileState::New | FileState::Partial(..))
+}
+
+/// 保存设置后「忽略匹配文件」开着没有：第一次填规则就是想用，顺手打开；之后只由页面上的勾选框管；规则清空就关掉
+fn skip_after_save(old: &Prefs, ignore: &[String]) -> bool {
+    !ignore.is_empty() && (old.skip_ignored || old.ignore.is_empty())
+}
+
+/// 设置对话框里忽略规则写错时，在输入框下面写出第几行、哪条、错在哪
+fn ignore_error(v: &crate::dialog::Values, cx: &App) -> AnyElement {
+    match ignore::parse(&v.text("ignore")) {
+        Err(e) => div().text_size(FS_SM).text_color(palette(cx).red).child((ai(cx).ignore_bad)(e.line, &e.pattern, &e.reason)).into_any_element(),
+        Ok(_) => div().into_any_element(),
+    }
+}
+
 pub struct AiReview {
     session: Arc<Session>,
     repo: WeakEntity<RepoView>,
@@ -300,6 +333,8 @@ pub struct AiReview {
     /// 上一轮留下的连接（agy 进程还热着，第二轮约 10 秒、冷启动约 60 秒）：后端设置和 Key 没变、空闲不到 10 分钟就接着用
     client: Option<(Arc<Mutex<Client>>, Config, String)>,
     idle: Option<Task<()>>,
+    /// 设置里的忽略规则和编好的正则：规则没变就不重新编
+    compiled: (Vec<String>, Ignore),
     _note_subs: Vec<Subscription>,
     _subs: Vec<Subscription>,
 }
@@ -377,6 +412,7 @@ impl AiReview {
             notes: HashMap::new(),
             client: None,
             idle: None,
+            compiled: (Vec::new(), Ignore::default()),
             _note_subs: Vec::new(),
             _subs: subs,
         };
@@ -499,6 +535,23 @@ impl AiReview {
         self.files.iter().find(|f| f.path == path)
     }
 
+    /// 设置里的忽略规则（编好的）和「忽略匹配文件」开着没有
+    fn rules(&mut self, cx: &App) -> (Ignore, bool) {
+        let p = prefs(cx);
+        if self.compiled.0 != p.ignore {
+            self.compiled = (p.ignore.clone(), Ignore::new(&p.ignore));
+        }
+        (self.compiled.1.clone(), p.skip_ignored)
+    }
+
+    /// 生效的忽略规则：开关关着时谁都不命中
+    fn ignore(&mut self, cx: &App) -> Ignore {
+        match self.rules(cx) {
+            (rules, true) => rules,
+            _ => Ignore::default(),
+        }
+    }
+
     fn select(&mut self, path: String, cx: &mut Context<Self>) {
         if self.selected.as_deref() != Some(&path) {
             self.selected = Some(path);
@@ -611,13 +664,15 @@ impl AiReview {
         self.start(VecDeque::from([path]), false, forced, cx);
     }
 
-    /// 全量分析：全部块都命中缓存的文件不进队列，正在看的文件排第一
+    /// 全量分析：全部块都命中缓存的文件、命中忽略规则的文件不进队列，正在看的文件排第一
     fn analyze_all(&mut self, force: bool, cx: &mut Context<Self>) {
-        if self.run.is_some() {
+        let ignore = self.ignore(cx);
+        // 没有要跑的文件时按钮是停用的；这里再挡一次，不为空范围白发规范摘要的请求、清掉现有的要点
+        if self.run.is_some() || !any_to_analyze(&self.files, &ignore) {
             return;
         }
         let s = self.store.lock().unwrap();
-        let mut queue: VecDeque<String> = self.files.iter().filter(|f| !f.blocks.is_empty() && (force || f.blocks.iter().any(|b| s.analysis(&b.fingerprint).is_none()))).map(|f| f.path.clone()).collect();
+        let mut queue: VecDeque<String> = self.files.iter().filter(|f| !f.blocks.is_empty() && !ignore.matches(&f.path) && (force || f.blocks.iter().any(|b| s.analysis(&b.fingerprint).is_none()))).map(|f| f.path.clone()).collect();
         drop(s);
         if let Some(sel) = &self.selected {
             if let Some(i) = queue.iter().position(|p| p == sel) {
@@ -660,6 +715,7 @@ impl AiReview {
         let slot = self.slot();
         let entry = Entry { at: now(), whole, scope: self.scope.clone(), slot: slot.clone(), left: r.left.clone(), right: r.right.clone(), background: background.clone(), ..Default::default() };
         let total = queue.len();
+        let ignore = self.ignore(cx);
         let task = cx.spawn({
             let (client, cancel) = (client.clone(), cancel.clone());
             async move |this, cx| {
@@ -723,7 +779,7 @@ impl AiReview {
                 let _ = this.update(cx, |this, cx| this.finish(None, cx));
             }
         });
-        self.run = Some(Run { queue, current: None, whole, forced, done: 0, total, failed: 0, phase: Phase::Conventions, cancel, resolved: r, entry, top: None, _task: task });
+        self.run = Some(Run { queue, current: None, whole, forced, done: 0, total, failed: 0, phase: Phase::Conventions, cancel, resolved: r, ignore, entry, top: None, _task: task });
         cx.notify();
     }
 
@@ -759,13 +815,14 @@ impl AiReview {
             run.failed += 1;
         }
         if o.error.is_none() {
-            if run.whole {
+            // 全量分析中途单独点了一个被忽略的文件：记成单文件历史，不进这一轮的全量快照
+            if run.whole && !run.ignore.matches(&path) {
                 run.entry.files.push(EntryFile { path: path.clone(), blocks });
                 run.entry.reused += o.reused;
                 run.entry.updated += o.updated;
                 run.entry.fresh += o.fresh;
             } else {
-                let entry = Entry { at: o.at, files: vec![EntryFile { path: path.clone(), blocks }], reused: o.reused, updated: o.updated, fresh: o.fresh, ..run.entry.clone() };
+                let entry = Entry { at: o.at, whole: false, files: vec![EntryFile { path: path.clone(), blocks }], reused: o.reused, updated: o.updated, fresh: o.fresh, top: Vec::new(), ..run.entry.clone() };
                 let mut s = self.store.lock().unwrap();
                 s.record(entry);
                 let _ = s.save();
@@ -775,19 +832,20 @@ impl AiReview {
         cx.notify();
     }
 
-    /// 全量分析跑完、没被停下、范围也没变：范围里所有已分析的块拿去总结；否则返回 None
+    /// 全量分析跑完、没被停下、范围也没变：范围里所有已分析的块（被忽略的文件除外）拿去总结；否则返回 None
     fn summary_items(&mut self, cx: &mut Context<Self>) -> Option<Vec<(String, String, Analysis)>> {
         let run = self.run.as_mut()?;
         if !run.whole || run.cancel.load(Ordering::Relaxed) || self.resolved.as_ref() != Some(&run.resolved) {
             return None;
         }
         run.phase = Phase::Summary;
+        let ignore = run.ignore.clone();
         cx.notify();
         let s = self.store.lock().unwrap();
-        Some(self.files.iter().flat_map(|f| f.blocks.iter().filter_map(|b| s.analysis(&b.fingerprint).map(|a| (f.path.clone(), b.fingerprint.clone(), a.clone())))).collect())
+        Some(self.files.iter().filter(|f| !ignore.matches(&f.path)).flat_map(|f| f.blocks.iter().filter_map(|b| s.analysis(&b.fingerprint).map(|a| (f.path.clone(), b.fingerprint.clone(), a.clone())))).collect())
     }
 
-    /// 一轮结束（跑完、被停下或后端出错）：全量分析记一条历史，范围里没跑到的全命中文件也算进去
+    /// 一轮结束（跑完、被停下或后端出错）：全量分析记一条历史，范围里没跑到的全命中文件也算进去（被忽略的除外）
     fn finish(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         let Some(mut run) = self.run.take() else { return };
         // 空闲 10 分钟后放掉连接，agy 进程跟着退出
@@ -811,7 +869,7 @@ impl AiReview {
             if self.resolved.as_ref() == Some(&run.resolved) {
                 let listed: HashSet<String> = entry.files.iter().map(|f| f.path.clone()).collect();
                 for f in &self.files {
-                    if !listed.contains(&f.path) && !f.blocks.is_empty() && f.blocks.iter().all(|b| s.analysis(&b.fingerprint).is_some()) {
+                    if !listed.contains(&f.path) && !run.ignore.matches(&f.path) && !f.blocks.is_empty() && f.blocks.iter().all(|b| s.analysis(&b.fingerprint).is_some()) {
                         entry.reused += f.blocks.len();
                         entry.files.push(EntryFile { path: f.path.clone(), blocks: f.blocks.iter().map(|b| b.fingerprint.clone()).collect() });
                     }
@@ -935,7 +993,9 @@ impl AiReview {
             .field(Field::text("key", a.key).masked().optional())
             .field(Field::text("agy", a.agy_command).value(b.agy.clone()).optional())
             .field(Field::text("timeout", a.timeout).value(b.timeout.to_string()).pattern(|s| s.trim().parse::<u64>().is_ok_and(|n| (30..=1800).contains(&n))))
-            .field(Field::checkbox("untracked", a.untracked, p.untracked));
+            .field(Field::checkbox("untracked", a.untracked, p.untracked))
+            .field(Field::textarea("ignore", a.ignore_rules).value(p.ignore.join("\n")).optional().pattern(|s| ignore::parse(s).is_ok()))
+            .preview(ignore_error);
         let Some(repo) = self.repo.upgrade() else { return };
         let rx = repo.update(cx, |r, cx| r.ask(spec, window, cx));
         cx.spawn(async move |this, cx| {
@@ -951,8 +1011,12 @@ impl AiReview {
                     note = Some(crate::credential::save(name, key.trim()).err().unwrap_or_else(|| ai(cx).key_saved.to_owned()));
                 }
                 let untracked = v.bool("untracked");
-                let reload = untracked != prefs(cx).untracked;
-                prefs_store::set(cx, "aiReview", Prefs { backend, untracked });
+                let old = prefs(cx);
+                let reload = untracked != old.untracked;
+                // 对话框不让带着写错的规则确认，这里一定解析得了
+                let ignore = ignore::parse(&v.text("ignore")).unwrap_or_default();
+                let skip_ignored = skip_after_save(&old, &ignore);
+                prefs_store::set(cx, "aiReview", Prefs { backend, untracked, ignore, skip_ignored });
                 this.message = note.unwrap_or_default();
                 if reload {
                     this.reload(cx);
@@ -1019,7 +1083,10 @@ impl AiReview {
             'R' | 'C' => p.accent,
             _ => p.orange,
         };
+        // 没分析过的被忽略文件标「已忽略」，标记是一道短横；分析过的照常显示风险 / 复核标记，只是文件名变灰
+        let ignored_mark = f.ignored && shows_ignored(&f.state, f.error.is_some());
         let (mark, label, tip): (gpui::Div, String, String) = match f.state.clone() {
+            _ if ignored_mark => (div().flex_none().w(px(8.)).h(px(2.)).bg(p.muted), a.state_ignored.into(), a.state_ignored_tip.into()),
             FileState::Skip => (dot(p.muted, true), a.state_skip.into(), String::new()),
             // 强制重审没成的文件也标出来：旧评注还在，但这次没更新上
             FileState::New | FileState::Partial(..) | FileState::Done(_) | FileState::Recheck if f.error.is_some() => (dot(p.red, true), a.state_failed.into(), f.error.as_deref().map(|e| error_text(cx, e)).unwrap_or_default()),
@@ -1046,9 +1113,9 @@ impl AiReview {
             .when(!selected, |s| s.hover(|s| s.bg(p.hover)))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.select(path.clone(), cx)))
-            .child(div().flex_none().w(px(12.)).font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_color(status_color).child(if f.untracked { "U".to_owned() } else { f.status.to_string() }))
-            .child(file_icon(&f.path, px(14.), cx))
-            .child(div().flex_1().min_w_0().truncate().font_family(MONO).child(name))
+            .child(div().flex_none().w(px(12.)).font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_color(if f.ignored { p.muted } else { status_color }).child(if f.untracked { "U".to_owned() } else { f.status.to_string() }))
+            .child(div().flex_none().when(f.ignored, |d| d.opacity(0.5)).child(file_icon(&f.path, px(14.), cx)))
+            .child(div().flex_1().min_w_0().truncate().font_family(MONO).when(f.ignored, |d| d.text_color(p.muted)).child(name))
             .child(div().flex().flex_none().items_center().gap(px(4.)).text_color(p.muted).child(mark).child(label))
             .into_any_element()
     }
@@ -1057,9 +1124,10 @@ impl AiReview {
         let p = palette(cx).clone();
         let t = t(cx);
         let query = self.filter.read(cx).value().trim().to_lowercase();
+        let (rules, skip) = self.rules(cx);
         let files: Vec<FileItem> = {
             let s = self.store.lock().unwrap();
-            self.files.iter().filter(|f| query.is_empty() || f.path.to_lowercase().contains(&query)).map(|f| FileItem { path: f.path.clone(), status: f.status, untracked: f.untracked, state: self.state(f, &s), error: self.outcomes.get(&f.path).and_then(|o| o.failure()).map(str::to_owned) }).collect()
+            self.files.iter().filter(|f| query.is_empty() || f.path.to_lowercase().contains(&query)).map(|f| FileItem { path: f.path.clone(), status: f.status, untracked: f.untracked, state: self.state(f, &s), ignored: skip && rules.matches(&f.path), error: self.outcomes.get(&f.path).and_then(|o| o.failure()).map(str::to_owned) }).collect()
         };
         let me = cx.entity().downgrade();
         let fold = move |open: bool, cx: &mut App| {
@@ -1121,8 +1189,43 @@ impl AiReview {
             .bg(p.surface)
             .child(div().mx(px(12.)).mb(px(4.)).text_size(FS_SM).text_color(p.muted).child(head))
             .when(!self.error.is_empty(), |s| s.child(div().mx(px(12.)).mb(px(4.)).text_size(FS_SM).text_color(p.red).child(error_text(cx, &self.error))))
+            .child(self.ignore_toggle(&rules, skip, cx))
             .child(file_list_bar(&self.filter, fold, cx))
             .child(div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll))
+            .into_any_element()
+    }
+
+    /// 文件树上方「忽略匹配文件」的勾选框和命中几个：没填规则时停用，分析进行中不让切换（和「AI 设置」一样）
+    fn ignore_toggle(&mut self, rules: &Ignore, on: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx).clone();
+        let a = ai(cx);
+        let empty = rules.is_empty();
+        let bad = rules.bad();
+        let hits = self.files.iter().filter(|f| rules.matches(&f.path)).count();
+        // 规则全写错（手改 settings.json）时开关也停用：下面的红字说要去改规则，不提示「先填写」
+        let tip = if empty && bad == 0 { a.ignore_no_rules } else { a.ignore_toggle_tip };
+        let toggle = div()
+            .id("ai-ignore")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+            .child(Checkbox::new("ai-ignore-box").checked(on && !empty).disabled(empty || self.run.is_some()).label(a.ignore_toggle).on_click(cx.listener(|_, v: &bool, _, cx| {
+                let p = Prefs { skip_ignored: *v, ..prefs(cx) };
+                prefs_store::set(cx, "aiReview", p);
+                cx.notify();
+            })))
+            .when(!empty, |d| d.child(div().text_color(p.muted).child(if on { (a.ignore_count)(hits) } else { (a.ignore_matched)(hits) })));
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(2.))
+            .mx(px(12.))
+            .mb(px(4.))
+            .text_size(FS_SM)
+            .child(toggle)
+            .when(bad > 0, |d| d.child(div().text_color(p.red).child((a.ignore_invalid)(bad))))
             .into_any_element()
     }
 
@@ -1238,6 +1341,9 @@ impl AiReview {
             return out;
         };
         let state = self.state(&f, &self.store.lock().unwrap());
+        let ignore = self.ignore(cx);
+        let ignored = ignore.matches(&f.path);
+        let can_all = any_to_analyze(&self.files, &ignore);
         let path = f.path.clone();
         // 文件名一行和本文件的操作
         let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(FS_SM).child(f.path.clone()));
@@ -1246,6 +1352,11 @@ impl AiReview {
             head = head.child(btn("ai-force-file").small().text(a.force_file).tip(a.force_file_tip).on_click(cx.listener(move |this, _, _, cx| this.analyze_file(p1.clone(), true, cx))));
         }
         out.push(head.into_any_element());
+        // 和文件树一致：分析过的照常显示旧评注和「强制重审」，不再提示
+        let failed = self.outcomes.get(&path).is_some_and(|o| o.failure().is_some());
+        if ignored && shows_ignored(&state, failed) {
+            out.push(line(a.ignore_file.into(), p.muted));
+        }
         match state {
             FileState::Skip => {
                 let text = if f.symlink { a.symlink } else if f.binary { a.binary } else if f.too_large { a.too_large } else { a.no_blocks };
@@ -1272,7 +1383,7 @@ impl AiReview {
                         .gap(px(8.))
                         .px(px(12.))
                         .child(btn("ai-analyze-file").primary().text(a.analyze_file).tip(a.analyze_file_tip).on_click(cx.listener(move |this, _, _, cx| this.analyze_file(p1.clone(), false, cx))))
-                        .child(btn("ai-analyze-all").text(a.analyze_all).tip(a.analyze_all_tip).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.analyze_all(false, cx))))
+                        .child(btn("ai-analyze-all").text(a.analyze_all).tip(a.analyze_all_tip).disabled(busy || !can_all).on_click(cx.listener(|this, _, _, cx| this.analyze_all(false, cx))))
                         .into_any_element(),
                 );
             }
@@ -1371,6 +1482,8 @@ impl AiReview {
         let a = ai(cx);
         let mut out: Vec<AnyElement> = Vec::new();
         let busy = self.run.is_some();
+        let ignore = self.ignore(cx);
+        let can_all = any_to_analyze(&self.files, &ignore);
         out.push(
             div()
                 .flex()
@@ -1378,10 +1491,13 @@ impl AiReview {
                 .gap(px(8.))
                 .px(px(12.))
                 .py(px(8.))
-                .child(btn("ai-all").primary().text(a.analyze_all).tip(a.analyze_all_tip).disabled(busy || self.files.is_empty()).on_click(cx.listener(|this, _, _, cx| this.analyze_all(false, cx))))
-                .child(btn("ai-all-force").text(a.force_all).tip(a.force_all_tip).disabled(busy || self.files.is_empty()).on_click(cx.listener(|this, _, _, cx| this.analyze_all(true, cx))))
+                .child(btn("ai-all").primary().text(a.analyze_all).tip(a.analyze_all_tip).disabled(busy || !can_all).on_click(cx.listener(|this, _, _, cx| this.analyze_all(false, cx))))
+                .child(btn("ai-all-force").text(a.force_all).tip(a.force_all_tip).disabled(busy || !can_all).on_click(cx.listener(|this, _, _, cx| this.analyze_all(true, cx))))
                 .into_any_element(),
         );
+        if !can_all && self.files.iter().any(|f| ignore.matches(&f.path)) {
+            out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.muted).child(a.ignore_all).into_any_element());
+        }
         if !self.top_error.is_empty() {
             out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.red).child(format!("{}: {}", a.top_failed, error_text(cx, &self.top_error))).into_any_element());
         }
@@ -1625,5 +1741,50 @@ impl Render for AiReview {
             row = row.child(layout::splitter("split-ai-panel", Key::AiPanel, true, 260., 720., true, cx)).child(self.render_panel(panel_w, window, cx));
         }
         div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(p.bg).child(self.render_bar(cx)).child(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, blocks: usize) -> ScopeFile {
+        ScopeFile { path: path.into(), blocks: vec![Block::default(); blocks], ..Default::default() }
+    }
+
+    fn rules(lines: &[&str]) -> Ignore {
+        Ignore::new(&lines.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    /// 二进制、太大的文件没有改动块，全量分析也跳过它们：和被忽略的文件放在一起时不算「有要跑的」
+    #[test]
+    fn whole_run_needs_a_file_with_blocks_that_is_not_ignored() {
+        let tests = rules(&["^tests/"]);
+        assert!(!any_to_analyze(&[], &tests));
+        assert!(!any_to_analyze(&[file("tests/a.rs", 2), file("logo.png", 0)], &tests));
+        assert!(any_to_analyze(&[file("tests/a.rs", 2), file("src/a.rs", 1)], &tests));
+        assert!(any_to_analyze(&[file("tests/a.rs", 2)], &Ignore::default()));
+    }
+
+    /// 已分析过的测试文件照常显示风险 / 复核标记：手动分析过多半想看结果
+    #[test]
+    fn only_unanalyzed_ignored_files_are_marked_ignored() {
+        for state in [FileState::New, FileState::Partial(1, 3), FileState::Skip] {
+            assert!(shows_ignored(&state, false), "{state:?}");
+        }
+        for state in [FileState::Done(Some(Risk::High)), FileState::Done(None), FileState::Recheck, FileState::Running, FileState::Queued] {
+            assert!(!shows_ignored(&state, false), "{state:?}");
+        }
+        assert!(!shows_ignored(&FileState::New, true));
+    }
+
+    #[test]
+    fn first_rules_switch_skipping_on_later_saves_keep_the_switch() {
+        let prefs = |ignore: &[&str], skip| Prefs { ignore: ignore.iter().map(|s| s.to_string()).collect(), skip_ignored: skip, ..Default::default() };
+        let new = vec!["^tests/".to_owned()];
+        assert!(skip_after_save(&prefs(&[], false), &new));
+        assert!(skip_after_save(&prefs(&["^fixtures/"], true), &new));
+        assert!(!skip_after_save(&prefs(&["^fixtures/"], false), &new));
+        assert!(!skip_after_save(&prefs(&["^fixtures/"], true), &[]));
     }
 }

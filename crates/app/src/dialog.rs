@@ -21,7 +21,8 @@ use std::time::Duration;
 pub enum Kind {
     /// `pattern`：文本必须匹配才能确认；规则说明放在 message 里
     Text(Option<fn(&str) -> bool>),
-    Textarea,
+    /// 同上，多行；写错的地方说不清时用 `Spec::preview` 在下面写出原因
+    Textarea(Option<fn(&str) -> bool>),
     Checkbox,
     /// 没有默认值时必须选一个才能确认
     Radio(Vec<(String, String)>),
@@ -54,7 +55,7 @@ impl Field {
         Field::new(key, label, Kind::Text(None))
     }
     pub fn textarea(key: impl Into<String>, label: impl Into<String>) -> Field {
-        Field::new(key, label, Kind::Textarea)
+        Field::new(key, label, Kind::Textarea(None))
     }
     pub fn checkbox(key: impl Into<String>, label: impl Into<String>, checked: bool) -> Field {
         Field { checked, ..Field::new(key, label, Kind::Checkbox) }
@@ -76,8 +77,12 @@ impl Field {
         self.optional = true;
         self
     }
+    /// 文本框、多行文本框：非空时必须通过 `test` 才能确认，没通过时边框标红
     pub fn pattern(mut self, test: fn(&str) -> bool) -> Field {
-        self.kind = Kind::Text(Some(test));
+        self.kind = match self.kind {
+            Kind::Textarea(_) => Kind::Textarea(Some(test)),
+            _ => Kind::Text(Some(test)),
+        };
         self
     }
 }
@@ -223,7 +228,7 @@ impl Dialog {
                     }
                     Control::Input(state)
                 }
-                Kind::Textarea => {
+                Kind::Textarea(_) => {
                     let value = f.text.clone();
                     let state = cx.new(|cx| {
                         let mut s = TextareaState::new(window, cx).rows(4);
@@ -275,10 +280,8 @@ impl Dialog {
         open.spec.fields.iter().zip(&open.controls).all(|(f, c)| match c {
             Control::Check(_) | Control::Select(_) | Control::Color(_) => true,
             Control::Choice(choice) => choice.is_some(),
-            Control::Input(state) => {
-                let v = state.read(cx).value();
-                f.optional || (!v.is_empty() && !matches!(f.kind, Kind::Text(Some(test)) if !test(&v)))
-            }
+            Control::Input(_) | Control::Area(_) if invalid(f, c, cx) => false,
+            Control::Input(state) => f.optional || !state.read(cx).value().is_empty(),
             Control::Area(state) => f.optional || !state.read(cx).value().is_empty(),
         })
     }
@@ -321,6 +324,16 @@ impl Dialog {
     }
 }
 
+/// 文本框里填了东西、却没通过 `pattern`
+fn invalid(f: &Field, c: &Control, cx: &App) -> bool {
+    let (test, value) = match (&f.kind, c) {
+        (Kind::Text(Some(test)), Control::Input(s)) => (test, s.read(cx).value()),
+        (Kind::Textarea(Some(test)), Control::Area(s)) => (test, s.read(cx).value()),
+        _ => return false,
+    };
+    !value.is_empty() && !test(&value)
+}
+
 impl Render for Dialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else { return div().into_any_element() };
@@ -345,11 +358,10 @@ impl Render for Dialog {
             let caption = || div().text_size(FS_SM).text_color(p.muted).child(f.label.clone());
             body = body.child(match c {
                 Control::Input(state) => {
-                    let invalid = matches!(f.kind, Kind::Text(Some(test)) if { let v = state.read(cx).value(); !v.is_empty() && !test(&v) });
-                    let input = Input::new(state).text_size(FS_MD).when(invalid, |s| s.border_color(p.red));
+                    let input = Input::new(state).text_size(FS_MD).when(invalid(f, c, cx), |s| s.border_color(p.red));
                     div().flex().flex_col().gap(px(4.)).child(caption()).child(input).into_any_element()
                 }
-                Control::Area(state) => div().flex().flex_col().gap(px(4.)).child(caption()).child(Textarea::new(state).font_family(MONO)).into_any_element(),
+                Control::Area(state) => div().flex().flex_col().gap(px(4.)).child(caption()).child(Textarea::new(state).font_family(MONO).when(invalid(f, c, cx), |s| s.border_color(p.red))).into_any_element(),
                 Control::Check(checked) => Checkbox::new(("dlg-check", i))
                     .checked(*checked)
                     .label(SharedString::from(f.label.clone()))

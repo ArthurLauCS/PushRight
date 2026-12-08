@@ -1,8 +1,9 @@
 //! AI 审查：三种审查范围的改动和按区块的指纹（scope）、审查后端 agy / HTTP（backend）、提示词和回复解析（prompt）、
-//! 块级缓存 / 文件记忆 / 规范摘要 / 审查历史（store）、给外部 AI 读的复核文件（export）。界面在 app 的 ai_review.rs。
+//! 块级缓存 / 文件记忆 / 规范摘要 / 审查历史（store）、给外部 AI 读的复核文件（export）、全量分析跳过哪些文件（ignore）。界面在 app 的 ai_review.rs。
 
 pub mod backend;
 pub mod export;
+pub mod ignore;
 pub mod prompt;
 pub mod scope;
 pub mod store;
