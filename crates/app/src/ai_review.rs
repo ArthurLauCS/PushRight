@@ -3,26 +3,26 @@
 //! 分析一次只跑一个文件（agy 会话在一轮里复用），全量分析跳过全命中缓存的文件、先分析正在看的文件、逐文件回显。
 //! 缓存、记忆、历史在引擎的 ai::store，存在应用数据目录；「需 AI 复核」和导出写工作区的 .ai-review/current.md。
 
-use crate::diff_view::{self, DiffPrefs, DiffView, Mode, Pager};
+use crate::diff_view::{self, DiffPrefs, DiffView, Frame, Mode, Pager};
 use crate::file_tree::{file_icon, file_list_bar, filter_input, folder_row, indent, tree_rows, TreeRow};
 use crate::git::{self, Session};
 use crate::i18n::{ai::Ai, error_text, t, I18n, Locale};
-use crate::icons::Icon;
+use crate::icons::{icon, Icon};
 use crate::layout::{self, layout, Key};
 use crate::repo_view::RepoView;
 use crate::revision_picker::{Picked, RevisionPicker};
 use crate::store as prefs_store;
-use crate::theme::{alpha, palette, select_bar, Palette, DISPLAY, FS_MD, FS_SM, LH_BODY, MONO, PROSE};
+use crate::theme::{alpha, palette, Palette, DISPLAY, FS_MD, FS_SM, LH_BODY, MONO, PROSE, R_MD, R_SM};
 use crate::time::fmt_time;
-use crate::ui::{btn, sep};
+use crate::ui::{btn, sep, Btn};
 use engine::ai::backend::{failure, Client, Config, Failure, Failures, Provider, MAX_FILE_FAILURES};
 use engine::ai::ignore::{self, Ignore};
 use engine::ai::prompt::{self, FileInput, Lang, Memory, ReviewFile};
-use engine::ai::scope::{self, Block, Kind, Resolved, Scope, ScopeFile};
+use engine::ai::scope::{self, Block, Kind, LineRange, Resolved, Scope, ScopeFile};
 use engine::ai::store::{self, CachedBlock, Conventions, Entry, EntryFile, MarkStatus, Store};
-use engine::ai::{export, now, Analysis, Dimension, Finding, GlobalReview, Risk, TopItem};
+use engine::ai::{export, now, Analysis, Detail, Dimension, Finding, GlobalReview, Risk, TopItem};
 use gpui::prelude::*;
-use gpui::{div, px, relative, uniform_list, AnyElement, AnyView, App, Context, Entity, FontWeight, Hsla, ScrollHandle, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window};
+use gpui::{div, px, relative, uniform_list, AnyElement, AnyView, App, Context, Div, ElementId, Entity, FontWeight, HighlightStyle, Hsla, Pixels, ScrollHandle, SharedString, Stateful, StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, Window};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -68,26 +68,238 @@ fn ai(cx: &App) -> &'static Ai {
     &t(cx).ai
 }
 
-fn risk_color(p: &Palette, r: Option<Risk>) -> Hsla {
+/// 决定 diff 里行位置的显示偏好：整个文件、上下文行数、忽略空白、并排
+fn diff_layout(cx: &App) -> (bool, u32, bool, bool) {
+    let p = diff_view::prefs(cx);
+    (p.whole, p.context, p.ignore_ws, p.side_by_side)
+}
+
+/// 卡片、标签、框按风险着色：色条和描边用的颜色，和垫在它淡底上的字色。没有风险算绿色（「无明显风险」）
+fn tone(p: &Palette, r: Option<Risk>) -> (Hsla, Hsla) {
     match r {
-        Some(Risk::High) => p.red,
-        Some(Risk::Medium) => p.orange,
-        Some(Risk::Contract) => p.blue,
-        Some(Risk::Low) => p.green,
-        None => p.muted,
+        Some(Risk::High) => (p.red, p.red_text),
+        Some(Risk::Medium) => (p.orange, p.orange_text),
+        Some(Risk::Contract) => (p.blue, p.blue_text),
+        Some(Risk::Low) | None => (p.green, p.green_text),
     }
 }
 
-/// AI 文字里的 `**重点**` 记号去掉再显示
-// TODO: 把 **重点** 按所在区域的语义着色，代替直接去掉记号
-fn plain(s: &str) -> String {
-    s.replace("**", "")
+/// 语义色的淡底和描边：框、标签、芯片都按这两档配
+fn soft(c: Hsla) -> Hsla {
+    alpha(c, 0.1)
+}
+
+fn edge(c: Hsla) -> Hsla {
+    alpha(c, 0.4)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mark {
+    Strong,
+    Code,
+}
+
+/// AI 文字里的两种轻量记号：`**重点**` 和反引号代码。返回去掉记号的文字和各段的位置（按顺序、不重叠），
+/// 代码段两头各垫一个空格当芯片的内边距。没配对的 `**` 去掉、不着色，没配对的反引号照原样显示；旧缓存没有记号时文字不变
+fn marks(s: &str) -> (String, Vec<(Range<usize>, Mark)>) {
+    let mut out = String::with_capacity(s.len());
+    let mut spans = Vec::new();
+    // 正在加粗的一段从 out 的哪里开始，和它被代码段切开的前几截：等到配对的 `**` 才算数
+    let mut strong: Option<usize> = None;
+    let mut held: Vec<Range<usize>> = Vec::new();
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let code = rest.strip_prefix('`').and_then(|r| r.find('`').filter(|&n| n > 0).map(|n| (&r[..n], &r[n + 1..])));
+        if let Some((code, after)) = code {
+            // 加粗里夹着代码：加粗断成两截，代码段只按代码显示
+            if let Some(start) = strong.filter(|&start| start < out.len()) {
+                held.push(start..out.len());
+            }
+            let start = out.len();
+            out.push(' ');
+            out.push_str(code);
+            out.push(' ');
+            spans.push((start..out.len(), Mark::Code));
+            strong = strong.map(|_| out.len());
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("**") {
+            strong = match strong {
+                Some(start) => {
+                    held.extend((start < out.len()).then_some(start..out.len()));
+                    spans.extend(held.drain(..).map(|r| (r, Mark::Strong)));
+                    None
+                }
+                None => Some(out.len()),
+            };
+            rest = after;
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    spans.sort_by_key(|(r, _)| r.start);
+    (out, spans)
+}
+
+/// AI 写的一段话：`**重点**` 用所在区域的语义色加粗、垫一层同色淡底，反引号代码换等宽字体、垫一层灰底
+fn rich(text: &str, color: Hsla, p: &Palette) -> StyledText {
+    let (plain, spans) = marks(text);
+    let fonts: Vec<(Range<usize>, SharedString)> = spans.iter().filter(|(_, m)| *m == Mark::Code).map(|(r, _)| (r.clone(), MONO.into())).collect();
+    let styles = spans.into_iter().map(|(r, m)| {
+        let style = match m {
+            Mark::Strong => HighlightStyle { color: Some(color), font_weight: Some(FontWeight::BOLD), background_color: Some(soft(color)), ..Default::default() },
+            Mark::Code => HighlightStyle { background_color: Some(alpha(p.muted, 0.16)), ..Default::default() },
+        };
+        (r, style)
+    });
+    StyledText::new(plain).with_highlights(styles).with_font_family_overrides(fonts)
+}
+
+/// 一段 AI 写的话：正文字体、段落行高
+fn prose(text: &str, color: Hsla, p: &Palette) -> Div {
+    div().min_w_0().font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(rich(text, color, p))
+}
+
+/// 细项位置里的行号范围：`a.rs:L15-L16`、`a.rs:L5, L8`、`a.rs:12`、`L42`；只写了函数名时为空
+fn detail_lines(at: &str) -> Vec<LineRange> {
+    let (tail, bare_ok) = match at.rfind(':') {
+        Some(i) => (&at[i + 1..], true),
+        None => (at, false),
+    };
+    let num = |s: &str| {
+        let s = s.trim().trim_matches('`');
+        let digits = s.strip_prefix(['L', 'l']).unwrap_or(s);
+        (bare_ok || digits.len() < s.len()).then(|| digits.parse::<u32>().ok()).flatten()
+    };
+    tail.split([',', '，', '、', ';', '；', ' '])
+        .filter_map(|part| {
+            let mut ends = part.split(['-', '–', '~']).map(num);
+            let lo = ends.next()??;
+            let hi = ends.next().flatten().unwrap_or(lo);
+            // 范围写反时只认起点
+            Some((lo, hi.max(lo)))
+        })
+        .collect()
 }
 
 /// 状态点：8px 实心方块或空心方块，形状配文字，不单靠颜色
-fn dot(color: Hsla, hollow: bool) -> gpui::Div {
+fn dot(color: Hsla, hollow: bool) -> Div {
     let d = div().flex_none().size(px(8.)).rounded(px(2.));
     if hollow { d.border_1().border_color(color) } else { d.bg(color) }
+}
+
+/// 风险标签：圆点加等级名，语义色字、淡底、描边
+fn level_tag(p: &Palette, r: Option<Risk>, text: &str) -> Div {
+    let (c, ink) = tone(p, r);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .px(px(6.))
+        .rounded(R_SM)
+        .border_1()
+        .border_color(edge(c))
+        .bg(soft(c))
+        .text_size(FS_SM)
+        .font_weight(FontWeight::BOLD)
+        .text_color(ink)
+        .child(div().flex_none().size(px(6.)).rounded_full().bg(c))
+        .child(text.to_owned())
+}
+
+/// 「改之前 → 为什么改」对比区：改之前灰标、字弱化；为什么改绿标，每条前一个绿色 ›，重点绿色
+fn intent_box(x: &Analysis, p: &Palette, a: &Ai) -> Option<Div> {
+    if x.before.is_empty() && x.why.is_empty() {
+        return None;
+    }
+    // 两个标签一样宽，右边的文字对齐成一列
+    let label = |text: &str| div().flex_none().w(px(64.)).mt(px(3.)).flex().justify_center().rounded(R_SM).border_1().text_size(FS_SM).font_weight(FontWeight::BOLD).child(text.to_owned());
+    let mut b = div().flex().flex_col().gap(px(8.)).px(px(10.)).py(px(8.)).rounded(R_SM).border_1().border_color(p.border).bg(p.surface);
+    if !x.before.is_empty() {
+        let mut text = div().flex().flex_col().flex_1().min_w_0().gap(px(2.)).child(prose(&x.before, p.text, p).text_color(p.muted));
+        if x.basis == "background" {
+            text = text.child(div().text_size(FS_SM).text_color(p.muted).child(a.from_background));
+        }
+        b = b.child(div().flex().items_start().gap(px(8.)).child(label(a.before).border_color(p.border).bg(p.raised).text_color(p.muted)).child(text));
+    }
+    if !x.why.is_empty() {
+        let list = div().flex().flex_col().flex_1().min_w_0().gap(px(4.)).children(x.why.iter().map(|w| {
+            div().flex().gap(px(6.)).child(div().flex_none().font_weight(FontWeight::BOLD).text_size(FS_MD).line_height(relative(LH_BODY)).text_color(p.green).child("›")).child(prose(w, p.green_text, p).flex_1().text_color(p.text))
+        }));
+        b = b.child(div().flex().items_start().gap(px(8.)).child(label(a.why).border_color(edge(p.green)).bg(soft(p.green)).text_color(p.green_text)).child(list));
+    }
+    Some(b)
+}
+
+/// 可能的新问题：有风险时按最重的等级整框着色（高红、中橙、契约蓝、低绿）并标出条数，每条带等级标签、重点按它的等级着色；
+/// 没有风险时收成一行绿条
+fn risk_box(x: &Analysis, p: &Palette, a: &Ai) -> AnyElement {
+    let Some(top) = x.risk() else {
+        return div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(R_SM)
+            .border_1()
+            .border_color(edge(p.green))
+            .bg(soft(p.green))
+            .text_size(FS_SM)
+            .font_weight(FontWeight::BOLD)
+            .text_color(p.green_text)
+            .child(icon(Icon::Check, px(14.), p.green_text))
+            .child(a.risks_clear)
+            .into_any_element();
+    };
+    let (color, ink) = tone(p, Some(top));
+    let (outer, inner) = boxed(color, px(3.), edge(color), soft(color));
+    let head = div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(4.)).border_b_1().border_color(edge(color)).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(ink).child(icon(Icon::Alert, px(14.), ink)).child((a.risks_count)(x.risks.len()));
+    let list = div().flex().flex_col().gap(px(6.)).px(px(10.)).py(px(8.)).children(x.risks.iter().map(|r| {
+        div().flex().items_start().gap(px(8.)).child(level_tag(p, Some(r.level), a.levels[r.level.index()]).mt(px(3.))).child(prose(&r.text, tone(p, Some(r.level)).1, p).flex_1().text_color(p.text))
+    }));
+    outer.child(inner.child(head).child(list)).into_any_element()
+}
+
+/// 小标签：浅灰底、描边（「改之前」、细项的依据）
+fn tag(p: &Palette, text: &str) -> Div {
+    div().flex_none().px(px(6.)).rounded(R_SM).border_1().border_color(p.border).bg(p.raised).text_size(FS_SM).text_color(p.muted).child(text.to_owned())
+}
+
+/// 可点的芯片（跳转芯片、维度筛选、发现的位置）：22px 高、带描边，颜色由调用方按选中与否配
+fn chip(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).flex().items_center().gap(px(4.)).h(px(22.)).px(px(8.)).rounded(R_SM).border_1().text_size(FS_SM)
+}
+
+/// 框里标题栏的右上圆角：框的 R_MD 减去 1px 描边
+const R_HEAD: Pixels = px(5.);
+
+/// 左边一条色条代替左边框的框（改动卡片、概览框、警示框、发现卡片）：其余三边是 `border` 色。
+/// 框里第一行带底色的标题栏要自己配 `rounded_tr(R_HEAD)`，不然方角盖到圆角外面
+fn boxed(bar: Hsla, bar_w: Pixels, border: Hsla, bg: Hsla) -> (Div, Div) {
+    let outer = div().flex().min_w_0().child(div().flex_none().w(bar_w).bg(bar).rounded_l(R_MD));
+    let inner = div().flex().flex_col().flex_1().min_w_0().bg(bg).border_t_1().border_r_1().border_b_1().border_color(border).rounded_r(R_MD);
+    (outer, inner)
+}
+
+/// 框的标题栏：语义色淡底，左边图标加标题（语义色字），右边一段灰色小字。
+/// 标题按自身宽度排，放不下时小字换到下一行，不把标题挤成两行
+fn box_head(p: &Palette, icon_name: Icon, title: impl IntoElement, meta: Option<String>, color: Hsla, text: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(6.))
+        .bg(soft(color))
+        .border_b_1()
+        .border_color(edge(color))
+        .rounded_tr(R_HEAD)
+        .child(div().flex().flex_grow(1.).min_w_0().items_start().gap(px(6.)).text_color(text).child(div().flex_none().pt(px(2.)).child(icon(icon_name, px(14.), text))).child(div().min_w_0().child(title)))
+        .children(meta.map(|m| div().flex_none().font_family(MONO).text_size(FS_SM).text_color(p.muted).child(m)))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -342,10 +554,19 @@ pub struct AiReview {
     diff: Entity<DiffView>,
     diff_request: usize,
     diff_error: String,
-    /// diff 读完后要定位的行（点了别的文件的发现位置）
-    pending_reveal: Option<(Option<u32>, Option<u32>)>,
-    /// 右栏里点中的块
+    /// 选中文件的 diff 还在读：这时点的块等读完再框
+    diff_loading: bool,
+    /// 决定 diff 里行位置的显示偏好（`diff_layout`），变了才把框出的块重新滚进视野
+    diff_layout: (bool, u32, bool, bool),
+    /// diff 读完后要把框出的块滚进视野（点了还在读的文件里的块、换了显示方式）
+    pending_reveal: bool,
+    /// 右栏里点中的块（diff 上框出它）和块里点中的细项（框里点亮它指向的行）：细项是评注 details 的下标
     active: Option<String>,
+    focus: Option<usize>,
+    /// 下一次渲染把点中的改动卡片滚到右栏顶上（点了跳转芯片或发现位置）
+    scroll_card: bool,
+    /// 全局深度审查只看哪个维度，None 是全部
+    dim: Option<Dimension>,
     filter: Entity<InputState>,
     closed: HashSet<String>,
     scroll: UniformListScrollHandle,
@@ -404,7 +625,14 @@ impl AiReview {
         let filter = filter_input(window, cx);
         let subs = vec![
             cx.subscribe(&target, |this, _, e: &Picked, cx| this.set_target(e.0.clone(), cx)),
-            cx.observe_global::<DiffPrefs>(|this, cx| this.load_diff(cx)),
+            // 换了显示方式（整个文件、上下文行数、并排……）行的位置全变了：读完把框出的块再滚进视野；
+            // 拖并排分隔条、切树形这类不动行位置的偏好不滚
+            cx.observe_global::<DiffPrefs>(|this, cx| {
+                let now = diff_layout(cx);
+                this.pending_reveal |= this.active.is_some() && now != this.diff_layout;
+                this.diff_layout = now;
+                this.load_diff(cx)
+            }),
             cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     cx.notify();
@@ -427,8 +655,13 @@ impl AiReview {
             diff,
             diff_request: 0,
             diff_error: String::new(),
-            pending_reveal: None,
+            diff_loading: false,
+            diff_layout: diff_layout(cx),
+            pending_reveal: false,
             active: None,
+            focus: None,
+            scroll_card: false,
+            dim: None,
             filter,
             closed: HashSet::new(),
             scroll: UniformListScrollHandle::new(),
@@ -592,6 +825,7 @@ impl AiReview {
         if self.selected.as_deref() != Some(&path) {
             self.selected = Some(path);
             self.active = None;
+            self.focus = None;
             self.show_last = false;
             self.load_diff(cx);
         }
@@ -606,9 +840,11 @@ impl AiReview {
         let request = self.diff_request;
         self.diff_error.clear();
         let (Some(r), Some(f)) = (self.resolved.clone(), self.selected.as_ref().and_then(|p| self.file(p)).cloned()) else {
+            self.diff_loading = false;
             self.diff.update(cx, |d, cx| d.clear(cx));
             return;
         };
+        self.diff_loading = true;
         let opts = diff_view::options(cx);
         let session = self.session.clone();
         let pager: Pager = {
@@ -626,12 +862,13 @@ impl AiReview {
                 if request != this.diff_request {
                     return;
                 }
+                this.diff_loading = false;
+                let reveal = std::mem::take(&mut this.pending_reveal);
                 match result {
                     Ok(d) => {
                         this.diff.update(cx, |v, cx| v.set(Some(d), &path, Mode::Readonly, Some(pager), None, None, cx));
-                        if let Some((old, new)) = this.pending_reveal.take() {
-                            this.diff.update(cx, |v, cx| v.reveal(old, new, cx));
-                        }
+                        // 重新读的同一个文件（改了显示方式、文件又改了）照样框着点中的块
+                        this.show_frame(reveal, cx);
                     }
                     Err(e) => this.diff_error = error_text(cx, &e),
                 }
@@ -641,17 +878,40 @@ impl AiReview {
         .detach();
     }
 
-    /// 点评注卡片或发现的位置：切到那个文件，diff 滚到那一块
-    fn reveal(&mut self, path: String, block: &Block, cx: &mut Context<Self>) {
-        self.active = Some(block.fingerprint.clone());
-        let at = block.first_change();
-        if self.selected.as_deref() == Some(&path) {
-            self.diff.update(cx, |v, cx| v.reveal(at.0, at.1, cx));
+    /// 点改动卡片或细项：切到那个文件，diff 上框出那一块并滚过去，diff 还在读时读完再框。`focus`：块里点中的细项
+    fn reveal(&mut self, path: String, fingerprint: String, focus: Option<usize>, cx: &mut Context<Self>) {
+        self.select(path, cx);
+        self.active = Some(fingerprint);
+        self.focus = focus;
+        if self.diff_loading {
+            self.pending_reveal = true;
         } else {
-            self.pending_reveal = Some(at);
-            self.select(path, cx);
+            self.show_frame(true, cx);
         }
-        cx.notify();
+    }
+
+    /// 点跳转芯片或发现的位置：回到当前文件页签框出那一块，它的卡片滚到右栏顶上
+    fn jump(&mut self, path: String, fingerprint: String, cx: &mut Context<Self>) {
+        self.tab = Tab::File;
+        self.scroll_card = true;
+        self.reveal(path, fingerprint, None, cx);
+    }
+
+    /// 按点中的块和细项给 diff 框：块号、行范围、风险等级做标签，细项写的行号点亮。点中的块不在这个文件里时去掉框
+    fn show_frame(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let a = ai(cx);
+        let found = self.selected.as_ref().and_then(|s| self.file(s)).and_then(|f| f.blocks.iter().position(|b| Some(&b.fingerprint) == self.active.as_ref()).map(|i| (i, f.blocks[i].clone())));
+        let frame = found.map(|(i, block)| {
+            let analysis = self.store.lock().unwrap().analysis(&block.fingerprint).cloned();
+            let mut label = (a.block)(i + 1, &block.range());
+            if let Some(x) = &analysis {
+                label = format!("{label} · {}", x.risk().map_or(a.no_risk, |r| a.levels[r.index()]));
+            }
+            let focus = self.focus.and_then(|k| analysis.as_ref()?.details.get(k)).map(|d| detail_lines(&d.at)).unwrap_or_default();
+            let (old, new) = block.span();
+            Frame { old, new, label, focus }
+        });
+        self.diff.update(cx, |v, cx| v.set_frame(frame, reveal, cx));
     }
 
     fn state(&self, f: &ScopeFile, s: &Store) -> FileState {
@@ -874,6 +1134,10 @@ impl AiReview {
                 s.record(entry);
                 let _ = s.save();
             }
+        }
+        // 正在看的文件分析完：框的标签换上新的风险等级，点亮的行按新的细项
+        if self.selected.as_deref() == Some(&path) {
+            self.show_frame(false, cx);
         }
         self.outcomes.insert(path, o);
         cx.notify();
@@ -1153,7 +1417,7 @@ impl AiReview {
             FileState::Running => (dot(p.text, false), a.state_running.into(), String::new()),
             FileState::Queued => (dot(p.text, true), a.state_queued.into(), String::new()),
             FileState::Recheck => (dot(p.accent, false).rounded(px(0.)), a.state_recheck.into(), a.recheck.into()),
-            FileState::Done(r) => (dot(risk_color(&p, r), false).rounded(px(4.)), r.map_or(a.no_risk.into(), |r| a.levels_short[r.index()].into()), r.map_or(a.no_risk.into(), |r| a.levels[r.index()].into())),
+            FileState::Done(r) => (dot(r.map_or(p.muted, |r| tone(&p, Some(r)).0), false).rounded(px(4.)), r.map_or(a.no_risk.into(), |r| a.levels_short[r.index()].into()), r.map_or(a.no_risk.into(), |r| a.levels[r.index()].into())),
         };
         let path = f.path.clone();
         let tip: SharedString = if tip.is_empty() { f.path.clone().into() } else { format!("{} · {tip}", f.path).into() };
@@ -1287,7 +1551,8 @@ impl AiReview {
             .into_any_element()
     }
 
-    /// 一块的评注。`live`：当前范围里的块，可以标记、定位；历史里的只读
+    /// 一块的评注卡片：标题栏（块号、风险、选中时的「Diff 已框选」、两个勾选框）、标题、「改之前 → 为什么改」对比区、
+    /// 逐点拆解、可能的新问题警示框。`live`：当前范围里的块，点卡片在 diff 上框出它，点细项再点亮它指向的行；历史里的只读，带路径和几行改动
     #[allow(clippy::too_many_arguments)]
     fn card(&mut self, n: usize, path: &str, block: &Block, analysis: Option<&Analysis>, live: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx).clone();
@@ -1296,107 +1561,131 @@ impl AiReview {
         let mark = self.store.lock().unwrap().mark(&fp);
         let active = live && self.active.as_deref() == Some(&fp);
         let risk = analysis.and_then(|x| x.risk());
-        let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).text_size(FS_SM).text_color(p.muted);
+        let id_chip = div().flex_none().px(px(6.)).rounded(R_SM).border_1().font_family(MONO).text_size(FS_SM).font_weight(FontWeight::BOLD).child((a.block)(n, &block.range()));
+        let id_chip = if active { id_chip.bg(p.accent).border_color(p.accent).text_color(p.on_accent) } else { id_chip.bg(p.raised).border_color(p.border).text_color(p.text) };
+        let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).border_b_1().rounded_tr(R_HEAD).text_size(FS_SM).child(id_chip);
+        head = if active { head.bg(soft(p.accent)).border_color(edge(p.accent)) } else { head.bg(p.surface).border_color(p.border) };
         if analysis.is_some() {
-            head = head.child(div().flex().items_center().gap(px(4.)).child(dot(risk_color(&p, risk), false).rounded(px(4.))).child(div().text_color(p.text).child(risk.map_or(a.no_risk, |r| a.levels[r.index()]))));
+            head = head.child(level_tag(&p, risk, risk.map_or(a.no_risk, |r| a.levels[r.index()])));
         }
-        head = head.child(div().font_family(MONO).child((a.block)(n, &block.range())));
+        // 块不在显示的 diff 里（忽略空白后没有改动、在别的分页）时不说已框选
+        if active && self.diff.read(cx).has_frame() {
+            head = head.child(div().flex().flex_none().items_center().gap(px(4.)).font_weight(FontWeight::BOLD).text_color(p.accent).child(dot(p.accent, true)).child(a.framed));
+        }
         if !live {
-            head = head.child(div().min_w_0().truncate().font_family(MONO).child(path.to_owned()));
+            head = head.child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(p.muted).child(path.to_owned()));
         }
         head = head.child(div().flex_1());
         if live && analysis.is_some() {
             let (f1, f2) = (fp.clone(), fp.clone());
             let reviewed = mark.status == MarkStatus::Reviewed;
             let recheck = mark.status == MarkStatus::Recheck;
-            head = head
-                .child(Checkbox::new(SharedString::from(format!("ai-reviewed-{fp}"))).checked(reviewed).label(a.reviewed).on_click(cx.listener(move |this, v: &bool, _, cx| this.set_mark(f1.clone(), if *v { MarkStatus::Reviewed } else { MarkStatus::None }, cx))))
-                .child(Checkbox::new(SharedString::from(format!("ai-recheck-{fp}"))).checked(recheck).label(a.recheck).on_click(cx.listener(move |this, v: &bool, _, cx| this.set_mark(f2.clone(), if *v { MarkStatus::Recheck } else { MarkStatus::None }, cx))));
+            // 两个勾选框放一组：栏窄时一起换到下一行，不拆开
+            head = head.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(Checkbox::new(SharedString::from(format!("ai-reviewed-{fp}"))).checked(reviewed).label(a.reviewed).on_click(cx.listener(move |this, v: &bool, _, cx| this.set_mark(f1.clone(), if *v { MarkStatus::Reviewed } else { MarkStatus::None }, cx))))
+                    .child(Checkbox::new(SharedString::from(format!("ai-recheck-{fp}"))).checked(recheck).label(a.recheck).on_click(cx.listener(move |this, v: &bool, _, cx| this.set_mark(f2.clone(), if *v { MarkStatus::Recheck } else { MarkStatus::None }, cx)))),
+            );
         }
-        let mut body = div().flex().flex_col().gap(px(8.)).min_w_0();
-        let section = |title: &str| div().mt(px(4.)).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(title.to_owned());
-        let prose = |text: String| div().min_w_0().font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(text);
+        let mut body = div().flex().flex_col().gap(px(10.)).min_w_0().px(px(12.)).pt(px(10.)).pb(px(12.));
         match analysis {
             None => body = body.child(div().text_size(FS_SM).text_color(p.muted).child(a.block_missing)),
             Some(x) => {
-                body = body.child(div().min_w_0().font_family(DISPLAY).text_size(FS_MD).font_weight(FontWeight::SEMIBOLD).child(x.title.clone()));
-                if !x.before.is_empty() {
-                    let title = if x.basis == "background" { a.before_background } else { a.before };
-                    body = body.child(section(title)).child(prose(x.before.clone()));
-                }
-                if !x.why.is_empty() {
-                    body = body.child(section(a.why)).children(x.why.iter().map(|w| div().flex().gap(px(8.)).child(div().flex_none().text_color(p.muted).child("·")).child(prose(w.clone()).flex_1())));
-                }
+                body = body.child(div().min_w_0().font_family(DISPLAY).text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&x.title, p.text, &p)));
+                body = body.children(intent_box(x, &p, a));
                 if !x.details.is_empty() {
-                    body = body.child(section(a.details)).children(x.details.iter().map(|d| {
-                        let mut line = div().flex().flex_col().gap(px(2.)).min_w_0().pl(px(8.)).border_l_1().border_color(p.border);
-                        let mut top = div().flex().flex_wrap().gap(px(8.)).text_size(FS_SM);
-                        if !d.at.is_empty() {
-                            top = top.child(div().min_w_0().font_family(MONO).text_color(p.text).child(d.at.clone()));
-                        }
-                        if !d.source.is_empty() {
-                            top = top.child(div().min_w_0().text_color(p.muted).child(d.source.clone()));
-                        }
-                        line = line.child(top).child(prose(d.what.clone()));
-                        if !d.reason.is_empty() {
-                            line = line.child(prose(d.reason.clone()).text_color(p.muted));
-                        }
-                        line
-                    }));
+                    let title = if live { a.details_live } else { a.details };
+                    body = body.child(div().flex().items_center().justify_between().gap(px(8.)).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(div().min_w_0().child(title)).child(div().flex_none().child((a.details_count)(x.details.len()))));
+                    for (k, d) in x.details.iter().enumerate() {
+                        let item = self.detail(path, &fp, k, d, live, cx);
+                        body = body.child(item);
+                    }
                 }
-                body = body.child(section(a.risks));
-                if x.risks.is_empty() {
-                    body = body.child(div().text_size(FS_SM).text_color(p.muted).child(a.no_risk));
-                }
-                body = body.children(x.risks.iter().map(|r| {
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(22.)).text_size(FS_SM).child(dot(risk_color(&p, Some(r.level)), false).rounded(px(4.))).child(a.levels_short[r.level.index()]))
-                        .child(prose(r.text.clone()).flex_1())
-                }));
+                body = body.child(risk_box(x, &p, a));
             }
         }
         if live && (mark.status == MarkStatus::Recheck || !mark.note.is_empty()) {
             let input = self.note_input(&fp, window, cx);
-            body = body.child(div().mt(px(4.)).child(Input::new(&input).small().text_size(FS_SM)));
+            body = body.child(Input::new(&input).small().text_size(FS_SM));
         }
         if !live {
             // 历史里看不到 diff：放几行改动当上下文
             let lines: Vec<String> = block.lines.iter().filter(|l| l.starts_with(['+', '-'])).take(8).cloned().collect();
-            body = body.child(div().p(px(8.)).bg(p.bg).font_family(MONO).text_size(FS_SM).children(lines.into_iter().map(|l| {
+            body = body.child(div().p(px(8.)).rounded(R_SM).bg(p.surface).font_family(MONO).text_size(FS_SM).children(lines.into_iter().map(|l| {
                 let color = if l.starts_with('+') { p.diff_added } else { p.diff_deleted };
                 div().min_w_0().truncate().text_color(color).child(l)
             })));
         }
-        let block = block.clone();
+        let bar = if active { p.accent } else if analysis.is_some() { tone(&p, risk).0 } else { p.border };
+        let (outer, inner) = boxed(bar, px(if active { 4. } else { 3. }), if active { p.accent } else { p.border }, p.bg);
+        let group = SharedString::from(format!("ai-card-{n}-{fp}"));
         let path = path.to_owned();
-        div()
-            .id(SharedString::from(format!("ai-card-{n}-{}", block.fingerprint)))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .px(px(12.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(p.border)
-            .when(active, |s| s.shadow(select_bar(&p)))
+        outer
+            .id(group.clone())
+            .group(group.clone())
+            .mx(px(12.))
+            .mb(px(10.))
             .when(live, |s| {
-                s.cursor_pointer().hover(|s| s.bg(alpha(p.hover, 0.5))).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(a.reveal_tip).build(window, cx)).on_click(cx.listener(move |this, _, _, cx| this.reveal(path.clone(), &block, cx)))
+                s.cursor_pointer().tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(a.reveal_tip).build(window, cx)).on_click(cx.listener(move |this, _, _, cx| this.reveal(path.clone(), fp.clone(), None, cx)))
             })
-            .child(head)
-            .child(body)
+            .child(inner.when(live && !active, |s| s.group_hover(group, |s| s.border_color(p.muted))).child(head).child(body))
             .into_any_element()
     }
 
-    fn render_file_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// 逐点拆解的一项：行号定位芯片、依据标签、改了什么、为什么。当前文件的块里可以点，点了在 diff 框里点亮它写的行
+    fn detail(&mut self, path: &str, fp: &str, k: usize, d: &Detail, live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx).clone();
+        let on = live && self.active.as_deref() == Some(fp) && self.focus == Some(k);
+        let mut top = div().flex().flex_wrap().items_center().gap(px(6.)).text_size(FS_SM);
+        if !d.at.is_empty() {
+            let loc = div().min_w_0().px(px(6.)).rounded(R_SM).border_1().font_family(MONO).font_weight(FontWeight::BOLD).child(d.at.clone());
+            top = top.child(if on { loc.bg(p.accent).border_color(p.accent).text_color(p.on_accent) } else { loc.bg(soft(p.blue)).border_color(edge(p.blue)).text_color(p.blue_text) });
+        }
+        if !d.source.is_empty() {
+            top = top.child(tag(&p, &d.source));
+        }
+        let mut item = div()
+            .id(SharedString::from(format!("ai-detail-{fp}-{k}")))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .min_w_0()
+            .pl(px(10.))
+            .pr(px(8.))
+            .py(px(6.))
+            .border_l_2()
+            .border_color(if on { p.accent } else { p.border })
+            .bg(if on { soft(p.accent) } else { p.surface })
+            .when(!d.at.is_empty() || !d.source.is_empty(), |s| s.child(top))
+            .child(prose(&d.what, p.text, &p).text_color(p.text));
+        if !d.reason.is_empty() {
+            item = item.child(prose(&d.reason, p.text, &p).text_size(FS_SM).line_height(relative(1.5)).text_color(p.muted));
+        }
+        if live {
+            let (path, fp) = (path.to_owned(), fp.to_owned());
+            item = item.cursor_pointer().hover(|s| s.border_color(p.accent)).on_click(cx.listener(move |this, _, _, cx| {
+                // 不让外面的卡片再收到这次点击：那会把点亮的细项清掉
+                cx.stop_propagation();
+                this.reveal(path.clone(), fp.clone(), Some(k), cx);
+            }));
+        }
+        item.into_any_element()
+    }
+
+    /// 当前文件页签：文件名和强制重审、分析状态、全文修改概览框、上次的风险、各块的卡片。
+    /// 第二个返回值是点了跳转芯片或发现位置后要滚到顶上的卡片在列表里的下标
+    fn render_file_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Vec<AnyElement>, Option<usize>) {
         let p = palette(cx).clone();
         let a = ai(cx);
         let mut out: Vec<AnyElement> = Vec::new();
         let line = |text: String, color: Hsla| div().px(px(12.)).py(px(8.)).text_size(FS_SM).text_color(color).child(text).into_any_element();
         let Some(f) = self.selected.as_ref().and_then(|s| self.file(s)).cloned() else {
             out.push(line(a.pick_file.into(), p.muted));
-            return out;
+            return (out, None);
         };
         let state = self.state(&f, &self.store.lock().unwrap());
         let ignore = self.ignore(cx);
@@ -1404,16 +1693,12 @@ impl AiReview {
         let can_all = any_to_analyze(&self.files, &ignore);
         let path = f.path.clone();
         // 文件名一行和本文件的操作
-        let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(FS_SM).child(f.path.clone()));
+        let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(FS_SM).text_color(p.muted).child(f.path.clone()));
         if matches!(state, FileState::Done(_) | FileState::Recheck | FileState::Partial(..)) {
             let p1 = path.clone();
             head = head.child(btn("ai-force-file").small().text(a.force_file).tip(a.force_file_tip).on_click(cx.listener(move |this, _, _, cx| this.analyze_file(p1.clone(), true, cx))));
         }
         out.push(head.into_any_element());
-        // 全文修改概览：文件的块正好是分析时那一组才有；旧缓存没有概览，只看下面各块的评注
-        if let Some(text) = self.store.lock().unwrap().summary(f.blocks.iter().map(|b| &b.fingerprint)) {
-            out.push(div().px(px(12.)).pb(px(8.)).font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(plain(text)).into_any_element());
-        }
         // 和文件树一致：分析过的照常显示旧评注和「强制重审」，不再提示
         let failed = self.outcomes.get(&path).is_some_and(|o| o.failure().is_some());
         if ignored && shows_ignored(&state, failed) {
@@ -1423,7 +1708,7 @@ impl AiReview {
             FileState::Skip => {
                 let text = if f.symlink { a.symlink } else if f.binary { a.binary } else if f.too_large { a.too_large } else { a.no_blocks };
                 out.push(line(text.into(), p.muted));
-                return out;
+                return (out, None);
             }
             FileState::Running => {
                 out.push(div().flex().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).text_size(FS_SM).child(div().text_color(p.text).child(a.analyzing)).child(btn("ai-stop-file").small().text(a.stop).on_click(cx.listener(|this, _, _, cx| this.stop(cx)))).into_any_element());
@@ -1451,7 +1736,7 @@ impl AiReview {
             }
             FileState::Partial(..) => {
                 let p1 = path.clone();
-                out.push(div().px(px(12.)).child(btn("ai-analyze-rest").small().text(a.analyze_file).tip(a.analyze_file_tip).on_click(cx.listener(move |this, _, _, cx| this.analyze_file(p1.clone(), false, cx)))).into_any_element());
+                out.push(div().px(px(12.)).pb(px(8.)).child(btn("ai-analyze-rest").small().text(a.analyze_file).tip(a.analyze_file_tip).on_click(cx.listener(move |this, _, _, cx| this.analyze_file(p1.clone(), false, cx)))).into_any_element());
             }
             FileState::Done(_) | FileState::Recheck => {}
         }
@@ -1462,18 +1747,29 @@ impl AiReview {
             cx.notify();
         }));
         let mut toggle = has_last.then_some(toggle);
-        let status_row = |text: String| div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.muted).child(text);
-        if let Some(o) = self.outcomes.get(&path).cloned() {
-            if let Some(e) = &o.error {
-                out.push(line(error_text(cx, e), p.red));
-            } else {
-                out.push(status_row((a.reuse)(o.reused, o.updated, o.fresh)).children(toggle.take()).into_any_element());
-                if o.missing > 0 {
-                    out.push(line((a.missing)(o.missing), p.orange));
-                }
+        // 这一页分析它的复用情况，或者上次分析的时间
+        let mut status: Option<String> = None;
+        let mut missing = 0;
+        if let Some(o) = self.outcomes.get(&path) {
+            match &o.error {
+                Some(e) => out.push(line(error_text(cx, e), p.red)),
+                None => (status, missing) = (Some((a.reuse)(o.reused, o.updated, o.fresh)), o.missing),
             }
         } else if let Some(at) = self.store.lock().unwrap().file_memory(&self.slot(), &path).map(|m| m.at).filter(|_| matches!(state, FileState::Done(_) | FileState::Recheck)) {
-            out.push(status_row((a.analyzed_at)(&fmt_time(cx, at))).children(toggle.take()).into_any_element());
+            status = Some((a.analyzed_at)(&fmt_time(cx, at)));
+        }
+        let analyses: Vec<Option<Analysis>> = {
+            let s = self.store.lock().unwrap();
+            f.blocks.iter().map(|b| s.analysis(&b.fingerprint).cloned()).collect()
+        };
+        let analyzed = analyses.iter().any(Option::is_some);
+        if analyzed {
+            out.push(self.overview(&f, &analyses, status.take(), toggle.take(), cx));
+        } else if let Some(text) = status.take() {
+            out.push(div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.muted).child(text).children(toggle.take()).into_any_element());
+        }
+        if missing > 0 {
+            out.push(line((a.missing)(missing), p.orange));
         }
         if let Some(toggle) = toggle.filter(|_| state == FileState::New) {
             out.push(div().px(px(12.)).pt(px(8.)).child(toggle).into_any_element());
@@ -1481,16 +1777,17 @@ impl AiReview {
         // 上次的风险这次修了没有
         let previous = self.store.lock().unwrap().file_memory(&self.slot(), &path).map(|m| m.previous.clone()).unwrap_or_default();
         if !previous.is_empty() && matches!(state, FileState::Done(_) | FileState::Recheck | FileState::Partial(..)) {
-            let mut box_ = div().flex().flex_col().gap(px(4.)).px(px(12.)).pb(px(8.)).child(div().text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(a.previous));
+            let mut box_ = div().flex().flex_col().gap(px(4.)).px(px(12.)).pb(px(10.)).child(div().text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(a.previous));
             for f in previous {
-                let (color, word) = if f.fixed { (p.green, a.fixed) } else { (p.orange, a.still_open) };
+                let (color, ink, word) = if f.fixed { (p.green, p.green_text, a.fixed) } else { (p.orange, p.orange_text, a.still_open) };
+                let text = if f.note.is_empty() { f.risk.clone() } else { format!("{} — {}", f.risk, f.note) };
                 box_ = box_.child(
                     div()
                         .flex()
                         .gap(px(8.))
                         .text_size(FS_SM)
                         .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(color, !f.fixed)).child(div().text_color(color).child(word)))
-                        .child(div().flex_1().min_w_0().font_family(PROSE).child(if f.note.is_empty() { f.risk.clone() } else { format!("{} — {}", f.risk, f.note) })),
+                        .child(div().flex_1().min_w_0().font_family(PROSE).child(rich(&text, ink, &p))),
                 );
             }
             out.push(box_.into_any_element());
@@ -1498,19 +1795,66 @@ impl AiReview {
         if self.show_last {
             out.extend(self.render_last(&path, window, cx));
         }
-        if matches!(state, FileState::Done(_) | FileState::Recheck | FileState::Partial(..) | FileState::Running | FileState::Queued) {
-            let analyses: Vec<Option<Analysis>> = {
-                let s = self.store.lock().unwrap();
-                f.blocks.iter().map(|b| s.analysis(&b.fingerprint).cloned()).collect()
-            };
-            if analyses.iter().any(Option::is_some) {
-                for (i, (b, x)) in f.blocks.iter().zip(analyses).enumerate() {
-                    let card = self.card(i + 1, &path, b, x.as_ref(), true, window, cx);
-                    out.push(card);
+        let mut target = None;
+        if analyzed {
+            for (i, (b, x)) in f.blocks.iter().zip(&analyses).enumerate() {
+                if self.scroll_card && self.active.as_ref() == Some(&b.fingerprint) {
+                    target = Some(out.len());
                 }
+                let card = self.card(i + 1, &path, b, x.as_ref(), true, window, cx);
+                out.push(card);
             }
         }
-        out
+        (out, target)
+    }
+
+    /// 全文修改概览框（蓝框）：全文摘要，旧缓存没有摘要时列各块标题；右上角块数和风险计数；
+    /// 跳到各块的芯片（点了在 diff 上框出那一块、卡片滚到顶上）；底下这次的缓存复用情况和「看上次评注」
+    fn overview(&mut self, f: &ScopeFile, analyses: &[Option<Analysis>], status: Option<String>, toggle: Option<Btn>, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx).clone();
+        let a = ai(cx);
+        let summary = self.store.lock().unwrap().summary(f.blocks.iter().map(|b| &b.fingerprint)).map(str::to_owned);
+        let mut counts = [0usize; 4];
+        for r in analyses.iter().flatten().filter_map(Analysis::risk) {
+            counts[r.index()] += 1;
+        }
+        let mut meta = vec![(a.overview_blocks)(f.blocks.len())];
+        meta.extend(counts.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, n)| format!("{} {n}", a.levels_short[k])));
+        let head = box_head(&p, Icon::Doc, div().text_size(FS_SM).font_weight(FontWeight::BOLD).child(a.overview), Some(meta.join(" · ")), p.blue, p.blue_text);
+        let mut body = div().flex().flex_col().gap(px(8.)).px(px(12.)).py(px(10.));
+        body = match summary {
+            Some(text) => body.child(prose(&text, p.blue_text, &p)),
+            // 旧缓存没有全文概览：列各块标题代替
+            None => body.children(f.blocks.iter().zip(analyses).enumerate().filter_map(|(i, (b, x))| {
+                let x = x.as_ref()?;
+                Some(div().flex().gap(px(8.)).child(div().flex_none().pt(px(3.)).font_family(MONO).text_size(FS_SM).text_color(p.muted).child((a.block)(i + 1, &b.range()))).child(prose(&x.title, p.text, &p).flex_1()))
+            })),
+        };
+        let mut chips = div().flex().flex_wrap().gap(px(6.));
+        for (i, (b, x)) in f.blocks.iter().zip(analyses).enumerate() {
+            let on = self.active.as_deref() == Some(&b.fingerprint);
+            let mark = div().flex_none().size(px(6.)).rounded_full();
+            let mark = match x {
+                Some(x) => mark.bg(tone(&p, x.risk()).0),
+                None => mark.border_1().border_color(p.muted),
+            };
+            let (path, fp) = (f.path.clone(), b.fingerprint.clone());
+            let chip = chip(("ai-jump", i))
+                .flex_none()
+                .font_family(MONO)
+                .text_color(p.text)
+                .cursor_pointer()
+                .child(mark)
+                .child((a.block)(i + 1, &b.range()))
+                .on_click(cx.listener(move |this, _, _, cx| this.jump(path.clone(), fp.clone(), cx)));
+            chips = chips.child(if on { chip.bg(p.selection).border_color(p.accent).font_weight(FontWeight::BOLD) } else { chip.bg(p.surface).border_color(p.border).hover(|s| s.bg(p.hover)) });
+        }
+        body = body.child(chips);
+        if status.is_some() || toggle.is_some() {
+            body = body.child(div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(6.)).border_t_1().border_color(p.border).text_size(FS_SM).text_color(p.muted).children(status).child(div().flex_1()).children(toggle));
+        }
+        let (outer, inner) = boxed(p.blue, px(3.), edge(p.blue), p.bg);
+        outer.mx(px(12.)).mb(px(10.)).child(inner.child(head).child(body)).into_any_element()
     }
 
     /// 「看上次评注」：历史里这个文件更早一次的块，不含这次分析记下的那条
@@ -1576,8 +1920,8 @@ impl AiReview {
             return out;
         }
         for (i, item) in self.legacy_top.clone().into_iter().enumerate() {
-            let block = self.file(&item.path).and_then(|f| f.blocks.iter().find(|b| b.fingerprint == item.fingerprint)).cloned();
-            let path = item.path.clone();
+            let found = self.file(&item.path).is_some_and(|f| f.blocks.iter().any(|b| b.fingerprint == item.fingerprint));
+            let (path, fp) = (item.path.clone(), item.fingerprint.clone());
             out.push(
                 div()
                     .id(("ai-top", i))
@@ -1588,103 +1932,153 @@ impl AiReview {
                     .py(px(8.))
                     .border_t_1()
                     .border_color(p.border)
-                    .when(block.is_some(), |s| s.cursor_pointer().hover(|s| s.bg(alpha(p.hover, 0.5))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(b) = &block {
-                            this.tab = Tab::File;
-                            this.reveal(path.clone(), b, cx);
-                        }
-                    }))
+                    .when(found, |s| {
+                        s.cursor_pointer().hover(|s| s.bg(alpha(p.hover, 0.5))).on_click(cx.listener(move |this, _, _, cx| this.jump(path.clone(), fp.clone(), cx)))
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .text_size(FS_SM)
-                            .child(div().flex().flex_none().items_center().gap(px(4.)).child(dot(risk_color(&p, Some(item.level)), false).rounded(px(4.))).child(a.levels_short[item.level.index()]))
+                            .child(div().flex().flex_none().items_center().gap(px(4.)).child(dot(tone(&p, Some(item.level)).0, false).rounded(px(4.))).child(a.levels_short[item.level.index()]))
                             .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(p.muted).child(item.path.clone())),
                     )
-                    .child(div().min_w_0().font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(item.text.clone()))
+                    .child(prose(&item.text, tone(&p, Some(item.level)).1, &p))
                     .into_any_element(),
             );
         }
         out
     }
 
-    /// 一次全局深度审查：整体结论、跨文件概括、风险计数，再按五个维度列发现；位置芯片点了切到那个文件、diff 滚到那一块
+    /// 一次全局深度审查：结论横幅（按最重的发现着色）带跨文件概括和风险计数，五个维度的筛选条，再按维度分组列发现卡片
     fn review_rows(&mut self, review: &GlobalReview, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = palette(cx).clone();
         let a = ai(cx);
         let level = review.level();
         let (risks, dims) = review.counts();
+        let (color, ink) = tone(&p, level);
         let mut out: Vec<AnyElement> = Vec::new();
-        out.push(
-            div()
-                .flex()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .border_t_1()
-                .border_color(p.border)
-                .child(div().flex().flex_none().items_center().h(px(20.)).child(dot(risk_color(&p, level), level.is_none()).rounded(px(4.))))
-                .child(div().flex_1().min_w_0().font_family(PROSE).text_size(FS_MD).font_weight(FontWeight::SEMIBOLD).line_height(relative(LH_BODY)).child(plain(&review.verdict)))
-                .into_any_element(),
-        );
+        let files: HashSet<&str> = review.findings.iter().flat_map(|f| f.places.iter().map(|place| place.path.as_str())).collect();
+        let title = div().font_family(DISPLAY).text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&review.verdict, ink, &p));
+        let head = box_head(&p, if level.is_some() { Icon::Alert } else { Icon::Check }, title, (!files.is_empty()).then(|| (a.review_files)(files.len())), color, ink);
+        let mut body = div().flex().flex_col().gap(px(8.)).px(px(12.)).py(px(10.));
         if !review.overview.is_empty() {
-            out.push(div().px(px(12.)).pb(px(8.)).font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(plain(&review.overview)).into_any_element());
+            body = body.child(prose(&review.overview, ink, &p));
         }
-        let mut counts = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).pb(px(8.)).text_size(FS_SM);
-        for (k, n) in risks.iter().enumerate().filter(|(_, n)| **n > 0) {
-            counts = counts.child(div().flex().items_center().gap(px(4.)).child(dot(risk_color(&p, Some(Risk::ALL[k])), false).rounded(px(4.))).child(format!("{} {n}", a.levels_short[k])));
+        if risks.iter().any(|n| *n > 0) {
+            let mut stats = div().flex().flex_wrap().items_center().gap(px(12.)).pt(px(6.)).border_t_1().border_color(p.border).text_size(FS_SM).text_color(p.muted);
+            for (k, n) in risks.iter().enumerate().filter(|(_, n)| **n > 0) {
+                stats = stats.child(div().flex().items_center().gap(px(4.)).child(div().flex_none().size(px(6.)).rounded_full().bg(tone(&p, Some(Risk::ALL[k])).0)).child(a.levels[k]).child(div().font_family(MONO).text_color(p.text).child(n.to_string())));
+            }
+            body = body.child(stats);
         }
-        out.push(counts.into_any_element());
-        for d in Dimension::ALL {
-            let head = if dims[d.index()] == 0 { format!("{} · {}", a.dimensions[d.index()], a.dimension_clear) } else { format!("{} · {}", a.dimensions[d.index()], dims[d.index()]) };
-            out.push(div().px(px(12.)).py(px(6.)).border_t_1().border_color(p.border).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(head).into_any_element());
+        let (outer, inner) = boxed(color, px(4.), edge(color), p.bg);
+        out.push(outer.mx(px(12.)).mb(px(10.)).child(inner.child(head).child(body)).into_any_element());
+        // 维度筛选：全部，或只看一个维度
+        let mut bar = div().flex().flex_wrap().gap(px(6.)).mx(px(12.)).mb(px(10.));
+        let options = std::iter::once((None, a.all_dimensions, review.findings.len())).chain(Dimension::ALL.into_iter().map(|d| (Some(d), a.dimensions[d.index()], dims[d.index()])));
+        for (i, (which, label, n)) in options.enumerate() {
+            let chip = chip(("ai-dim", i))
+                .cursor_pointer()
+                .child(label)
+                .child(div().font_family(MONO).child(n.to_string()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dim = which;
+                    cx.notify();
+                }));
+            bar = bar.child(if self.dim == which { chip.bg(p.selection).border_color(p.accent).text_color(p.text).font_weight(FontWeight::BOLD) } else { chip.bg(p.bg).border_color(p.border).text_color(p.muted).hover(|s| s.text_color(p.text)) });
+        }
+        out.push(bar.into_any_element());
+        let only = self.dim;
+        for d in Dimension::ALL.into_iter().filter(|d| only.is_none_or(|x| x == *d)) {
+            let name = a.dimensions[d.index()];
+            if dims[d.index()] == 0 {
+                out.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .mx(px(12.))
+                        .mb(px(8.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(R_MD)
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.bg)
+                        .text_size(FS_SM)
+                        .text_color(p.muted)
+                        .child(div().min_w_0().child(name))
+                        .child(div().flex().flex_none().items_center().gap(px(4.)).font_weight(FontWeight::BOLD).text_color(p.green_text).child(icon(Icon::Check, px(12.), p.green_text)).child(a.dimension_clear))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            out.push(div().flex().items_center().justify_between().gap(px(8.)).mx(px(12.)).mt(px(4.)).mb(px(6.)).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(div().min_w_0().child(name)).child(div().flex_none().child((a.findings_count)(dims[d.index()]))).into_any_element());
             let mut findings: Vec<(usize, &Finding)> = review.findings.iter().enumerate().filter(|(_, f)| f.dimension == d).collect();
             findings.sort_by_key(|(_, f)| f.level);
             for (i, f) in findings {
-                let mut card = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .px(px(12.))
-                    .pb(px(8.))
-                    .text_size(FS_SM)
-                    .child(div().flex().gap(px(8.)).child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(risk_color(&p, Some(f.level)), false).rounded(px(4.))).child(a.levels_short[f.level.index()])).child(div().flex_1().min_w_0().font_family(PROSE).font_weight(FontWeight::SEMIBOLD).child(plain(&f.title))));
-                if !f.impact.is_empty() {
-                    card = card.child(div().min_w_0().font_family(PROSE).line_height(relative(LH_BODY)).child(plain(&f.impact)));
-                }
-                if !f.advice.is_empty() {
-                    card = card.child(div().min_w_0().font_family(PROSE).line_height(relative(LH_BODY)).text_color(p.green).child((a.advice)(&plain(&f.advice))));
-                }
-                let mut chips = div().flex().flex_wrap().gap(px(4.));
-                for (j, place) in f.places.iter().enumerate() {
-                    let block = self.file(&place.path).and_then(|file| file.blocks.iter().find(|b| b.fingerprint == place.fingerprint)).cloned();
-                    let label = block.as_ref().map_or_else(|| place.path.clone(), |b| format!("{}:{}", place.path, b.range()));
-                    let path = place.path.clone();
-                    chips = chips.child(
-                        div()
-                            .id(("ai-place", i * 1000 + j))
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .bg(alpha(p.hover, 0.6))
-                            .font_family(MONO)
-                            .text_color(if block.is_some() { p.text } else { p.muted })
-                            .child(label)
-                            .when(block.is_some(), |s| s.cursor_pointer().hover(|s| s.bg(p.hover)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(b) = &block {
-                                    this.tab = Tab::File;
-                                    this.reveal(path.clone(), b, cx);
-                                }
-                            })),
-                    );
-                }
-                out.push(card.child(chips).into_any_element());
+                let card = self.finding(i, f, cx);
+                out.push(card);
             }
         }
         out
+    }
+
+    /// 一条跨文件发现：等级标签、标题、跨文件影响（重点按等级着色）、绿色「建议处理」条、各位置的跳转芯片。
+    /// 芯片点了切到那个文件、在 diff 上框出那一块；块不在当前范围里时芯片灰着、不能点
+    fn finding(&mut self, i: usize, f: &Finding, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx).clone();
+        let a = ai(cx);
+        let (color, ink) = tone(&p, Some(f.level));
+        let head = div().flex().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).bg(soft(color)).border_b_1().border_color(p.border).rounded_tr(R_HEAD).child(level_tag(&p, Some(f.level), a.levels[f.level.index()]));
+        let mut body = div().flex().flex_col().gap(px(8.)).px(px(12.)).pt(px(8.)).pb(px(10.)).child(div().min_w_0().font_family(DISPLAY).text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&f.title, p.text, &p)));
+        if !f.impact.is_empty() {
+            body = body.child(prose(&f.impact, ink, &p));
+        }
+        if !f.advice.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(R_SM)
+                    .border_1()
+                    .border_color(edge(p.green))
+                    .bg(soft(p.green))
+                    .child(div().flex_none().font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).font_weight(FontWeight::BOLD).text_color(p.green_text).child(a.advice))
+                    .child(prose(&f.advice, p.green_text, &p).flex_1()),
+            );
+        }
+        let mut chips = div().flex().flex_wrap().gap(px(6.));
+        for (j, place) in f.places.iter().enumerate() {
+            let found = self.file(&place.path).and_then(|file| file.blocks.iter().position(|b| b.fingerprint == place.fingerprint).map(|k| (a.block)(k + 1, &file.blocks[k].range())));
+            // 芯片上只写文件名，完整路径在悬停提示里：右栏窄，带目录的长路径会把块号挤掉
+            let name = place.path.rsplit('/').next().unwrap_or(&place.path);
+            let label = match &found {
+                Some(block) => format!("{name} · {block}"),
+                None => name.to_owned(),
+            };
+            let tip = SharedString::from(place.path.clone());
+            let chip = chip(("ai-place", i * 1000 + j))
+                .max_w_full()
+                .font_family(MONO)
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx));
+            chips = chips.child(match found {
+                Some(_) => {
+                    let (path, fp) = (place.path.clone(), place.fingerprint.clone());
+                    chip.border_color(edge(p.blue)).bg(soft(p.blue)).text_color(p.blue_text).cursor_pointer().hover(|s| s.bg(p.selection).border_color(p.accent).text_color(p.text)).child(dot(p.blue_text, true)).child(div().min_w_0().truncate().child(label)).on_click(cx.listener(move |this, _, _, cx| this.jump(path.clone(), fp.clone(), cx)))
+                }
+                None => chip.border_color(p.border).bg(p.surface).text_color(p.muted).child(div().min_w_0().truncate().child(label)),
+            });
+        }
+        body = body.child(chips);
+        let (outer, inner) = boxed(color, px(3.), p.border, p.bg);
+        outer.mx(px(12.)).mb(px(8.)).child(inner.child(head).child(body)).into_any_element()
     }
 
     fn render_history(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1730,7 +2124,7 @@ impl AiReview {
         for Row { i, at, whole, kind, what, files, reuse, stats } in rows {
             let mut risks = div().flex().flex_wrap().items_center().gap(px(8.));
             for (k, n) in stats.iter().enumerate().filter(|(_, n)| **n > 0) {
-                risks = risks.child(div().flex().items_center().gap(px(4.)).child(dot(risk_color(&p, Some(Risk::ALL[k])), false).rounded(px(4.))).child(format!("{} {n}", a.levels_short[k])));
+                risks = risks.child(div().flex().items_center().gap(px(4.)).child(dot(tone(&p, Some(Risk::ALL[k])).0, false).rounded(px(4.))).child(format!("{} {n}", a.levels_short[k])));
             }
             out.push(
                 div()
@@ -1791,8 +2185,8 @@ impl AiReview {
                     .px(px(12.))
                     .py(px(4.))
                     .text_size(FS_SM)
-                    .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(risk_color(&p, Some(item.level)), false).rounded(px(4.))).child(a.levels_short[item.level.index()]))
-                    .child(div().flex_1().min_w_0().font_family(PROSE).child(format!("{} — {}", item.path, item.text)))
+                    .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(tone(&p, Some(item.level)).0, false).rounded(px(4.))).child(a.levels_short[item.level.index()]))
+                    .child(div().flex_1().min_w_0().font_family(PROSE).child(rich(&format!("{} — {}", item.path, item.text), tone(&p, Some(item.level)).1, &p)))
                     .into_any_element(),
             );
         }
@@ -1819,8 +2213,16 @@ impl AiReview {
         let a = ai(cx);
         let tab = self.tab;
         let mut tabs = div().flex().flex_none().items_center().gap(px(2.)).px(px(8.)).py(px(6.)).border_b_1().border_color(p.border);
-        for (i, (label, which)) in [(a.tab_file, Tab::File), (a.tab_review, Tab::Review)].into_iter().enumerate() {
+        // 页签上带条数：当前文件几块、全局深度审查几条发现
+        let blocks = self.selected.as_ref().and_then(|s| self.file(s)).map_or(0, |f| f.blocks.len());
+        let file_label = if blocks > 0 { (a.tab_file_count)(blocks) } else { a.tab_file.to_owned() };
+        let review_label = self.review.as_ref().map_or_else(|| a.tab_review.to_owned(), |r| (a.tab_review_count)(r.findings.len()));
+        for (i, (label, which)) in [(file_label, Tab::File), (review_label, Tab::Review)].into_iter().enumerate() {
             tabs = tabs.child(btn(("ai-tab", i)).small().text(label).on(tab == which).on_click(cx.listener(move |this, _, _, cx| {
+                // 换页签从顶上看起，不沿用另一页滚到的位置
+                if this.tab != which {
+                    this.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                }
                 this.tab = which;
                 cx.notify();
             })));
@@ -1838,12 +2240,17 @@ impl AiReview {
         if !self.message.is_empty() {
             content.push(div().px(px(12.)).py(px(8.)).text_size(FS_SM).text_color(p.text).bg(alpha(p.hover, 0.6)).child(self.message.clone()).into_any_element());
         }
-        content.extend(match tab {
+        let (items, card) = match tab {
             Tab::File => self.render_file_tab(window, cx),
-            Tab::Review => self.render_review_tab(cx),
-            Tab::History => self.render_history(cx),
-            Tab::Entry(i) => self.render_entry(i, window, cx),
-        });
+            Tab::Review => (self.render_review_tab(cx), None),
+            Tab::History => (self.render_history(cx), None),
+            Tab::Entry(i) => (self.render_entry(i, window, cx), None),
+        };
+        if let Some(ix) = card {
+            self.panel_scroll.scroll_to_top_of_item(content.len() + ix);
+        }
+        self.scroll_card = false;
+        content.extend(items);
         let body = div().id("ai-panel-body").size_full().overflow_y_scroll().track_scroll(&self.panel_scroll).pb(px(16.)).children(content);
         div()
             .flex()
@@ -1960,5 +2367,40 @@ mod tests {
         assert!(worth_recording(&Entry { files: files.clone(), reused: 2, fresh: 1, ..Default::default() }));
         assert!(worth_recording(&Entry { files: files.clone(), updated: 1, ..Default::default() }));
         assert!(worth_recording(&Entry { files, review: Some(GlobalReview::default()), ..Default::default() }));
+    }
+
+    #[test]
+    fn marks_find_strong_and_code_and_drop_unpaired_markers() {
+        let spans = |s: &str| {
+            let (text, spans) = marks(s);
+            (text.clone(), spans.into_iter().map(|(r, m)| (text[r].to_owned(), m)).collect::<Vec<_>>())
+        };
+        // 旧缓存没有记号：原样
+        assert_eq!(spans("改了登录流程"), ("改了登录流程".to_owned(), vec![]));
+        assert_eq!(spans("把 **缓存** 改成 `rename`"), ("把 缓存 改成  rename ".to_owned(), vec![("缓存".to_owned(), Mark::Strong), (" rename ".to_owned(), Mark::Code)]));
+        // 加粗里夹着代码：加粗断成两段，代码段只算代码
+        assert_eq!(spans("**先写 `tmp` 再改名**").1, vec![("先写 ".to_owned(), Mark::Strong), (" tmp ".to_owned(), Mark::Code), (" 再改名".to_owned(), Mark::Strong)]);
+        // 没配对的 ** 去掉、不着色；没配对的反引号照原样
+        assert_eq!(spans("**没写完 和 `半个"), ("没写完 和 `半个".to_owned(), vec![]));
+        assert_eq!(spans("a **b** c **d").1, vec![("b".to_owned(), Mark::Strong)]);
+        assert_eq!(spans("空的 ``").0, "空的 ``");
+        // 代码段里的 ** 不和外面的配对
+        assert_eq!(spans("**注意 `a**b`"), ("注意  a**b ".to_owned(), vec![(" a**b ".to_owned(), Mark::Code)]));
+    }
+
+    #[test]
+    fn detail_lines_read_line_numbers_but_not_function_names() {
+        assert_eq!(detail_lines("store.rs:L15-L16"), vec![(15, 16)]);
+        assert_eq!(detail_lines("store.rs:L5, L8"), vec![(5, 5), (8, 8)]);
+        assert_eq!(detail_lines("store.rs:L15-L16、L20"), vec![(15, 16), (20, 20)]);
+        assert_eq!(detail_lines("big.rs:L10-L900"), vec![(10, 900)]);
+        assert_eq!(detail_lines("src/a.rs:12"), vec![(12, 12)]);
+        assert_eq!(detail_lines("L42"), vec![(42, 42)]);
+        assert_eq!(detail_lines("`a.rs:L3~L4`"), vec![(3, 4)]);
+        // 只写了函数名、文件名里带数字、范围写反
+        assert!(detail_lines("load2").is_empty());
+        assert!(detail_lines("Load").is_empty());
+        assert!(detail_lines("a.rs:save()").is_empty());
+        assert_eq!(detail_lines("a.rs:L9-L3"), vec![(9, 9)]);
     }
 }

@@ -662,21 +662,6 @@ impl DiffView {
         }
     }
 
-    /// 滚到某一行（AI 审查里点评注卡片）：有新文件行号按新行号找，纯删除按旧行号；上面留一行上下文。找到返回 true
-    pub fn reveal(&mut self, old: Option<u32>, new: Option<u32>, cx: &mut Context<Self>) -> bool {
-        let Some(d) = self.diff().cloned() else { return false };
-        let hit = |l: &Line| if new.is_some() { l.new_no == new } else { old.is_some() && l.old_no == old };
-        let ix = self.items.iter().position(|item| match item {
-            Item::Line(h, i) => hit(&d.hunks[*h].lines[*i]),
-            Item::Split(h, l, r) => [l, r].iter().any(|x| x.is_some_and(|i| hit(&d.hunks[*h].lines[i]))),
-            Item::Hunk(_) | Item::Note(_) => false,
-        });
-        let Some(ix) = ix else { return false };
-        self.list.scroll_to(ListOffset { item_ix: ix.saturating_sub(1), offset_in_item: px(0.) });
-        cx.notify();
-        true
-    }
-
     /// 框在显示的 diff 里找到了位置、真的画出来了
     pub fn has_frame(&self) -> bool {
         self.framed.is_some()

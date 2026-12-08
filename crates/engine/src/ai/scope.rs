@@ -86,23 +86,6 @@ impl Block {
         Block { header, old_start, new_start, lines, fingerprint }
     }
 
-    /// 第一行增删在两边的行号（删除行只有旧行号，新增行只有新行号），diff 定位用
-    pub fn first_change(&self) -> (Option<u32>, Option<u32>) {
-        let (mut old, mut new) = (self.old_start, self.new_start);
-        for l in &self.lines {
-            match l.chars().next() {
-                Some('+') => return (None, Some(new)),
-                Some('-') => return (Some(old), None),
-                Some('\\') => {}
-                _ => {
-                    old += 1;
-                    new += 1;
-                }
-            }
-        }
-        (None, None)
-    }
-
     /// 第一处到最后一处增删（含夹在中间的上下文）在旧文件、新文件里的行号范围，diff 里框出这一块用。
     /// 纯新增没有旧的一边，纯删除没有新的一边，没有增删时两边都没有
     pub fn span(&self) -> (Option<LineRange>, Option<LineRange>) {
@@ -440,7 +423,6 @@ mod tests {
         let other = Block::new("g.rs", "@@ -1,3 +1,3 @@".into(), lines);
         assert_eq!(one.fingerprint, moved.fingerprint);
         assert_ne!(one.fingerprint, other.fingerprint);
-        assert_eq!(moved.first_change(), (Some(41), None));
         assert_eq!(moved.span(), (Some((41, 41)), Some((43, 43))));
         assert_eq!(moved.range(), "L43");
         let deleted = Block::new("f.rs", "@@ -5,4 +5,1 @@".into(), vec![" a".into(), "-b".into(), "-c".into(), "-d".into()]);
