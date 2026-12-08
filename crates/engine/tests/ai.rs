@@ -5,7 +5,7 @@ use engine::ai::backend::{Client, Config};
 use engine::ai::prompt::Lang;
 use engine::ai::scope::{self, Kind, Scope};
 use engine::ai::store::{slot, worktree_id, MarkStatus, Store};
-use engine::ai::{export, Analysis};
+use engine::ai::{export, Analysis, Dimension, Finding, GlobalReview, Place, Risk};
 use engine::Repo;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -153,8 +153,12 @@ fn export_writes_current_md_and_keeps_status_clean() {
     let b = &files[1].blocks[0];
     store.put("f.rs", b, Analysis { title: "改第 18 行".into(), why: vec!["原因".into()], ..Default::default() });
     store.set_mark(&b.fingerprint, MarkStatus::Recheck, "再看看边界".into());
-    let text = export::render(&store, &files, "工作区", Lang::Zh);
-    assert!(text.contains("## 需 AI 复核 (1)"));
+    let place = Place { path: "f.rs".into(), fingerprint: b.fingerprint.clone() };
+    let review = GlobalReview { verdict: "先别提交".into(), findings: vec![Finding { level: Risk::Medium, dimension: Dimension::Tests, title: "第 18 行没有测试".into(), advice: "补一条边界测试".into(), places: vec![place], ..Default::default() }], ..Default::default() };
+    let text = export::render(&store, &files, "工作区", Some(&review), Lang::Zh);
+    // 跨文件发现在最前面，带建议处理和位置；后面照旧是需 AI 复核和全部评注
+    assert!(text.contains("## 跨文件发现 (1)\n\n#### [中] 测试与验证缺口 · 第 18 行没有测试\n\n- 建议处理: 补一条边界测试\n- 涉及位置: `f.rs:L18`"));
+    assert!(text.find("## 跨文件发现").unwrap() < text.find("## 需 AI 复核 (1)").unwrap());
     assert!(text.contains("`f.rs:L18`") && text.contains("再看看边界"));
     let file = export::write(&repo, &text).unwrap();
     assert!(file.ends_with("current.md"));

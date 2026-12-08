@@ -56,6 +56,11 @@ pub struct Palette {
     pub green: Hsla,
     /// 蓝：冲突里的「我方」一侧
     pub blue: Hsla,
+    /// 功能色的字：垫在功能色淡底（加透明度）上的文字和标签用这一档，对比度比功能色本身够
+    pub red_text: Hsla,
+    pub orange_text: Hsla,
+    pub green_text: Hsla,
+    pub blue_text: Hsla,
     pub on_danger: Hsla,
     /// diff 里的语法高亮
     pub syn_keyword: Hsla,
@@ -123,6 +128,10 @@ impl Palette {
             orange: h(0xdb6d28),
             green,
             blue: h(0x4493f8),
+            red_text: h(0xff7b72),
+            orange_text: h(0xffa657),
+            green_text: h(0x56d364),
+            blue_text: h(0x79c0ff),
             on_danger: h(0x0d1117),
             syn_keyword: h(0xff7b72),
             syn_string: h(0xa5d6ff),
@@ -160,6 +169,10 @@ impl Palette {
             orange: h(0xbc4c00),
             green,
             blue: h(0x0969da),
+            red_text: h(0xa40e26),
+            orange_text: h(0x953800),
+            green_text: h(0x116329),
+            blue_text: h(0x0550ae),
             on_danger: h(0xffffff),
             syn_keyword: h(0xcf222e),
             syn_string: h(0x0a3069),

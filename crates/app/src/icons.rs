@@ -79,6 +79,9 @@ icons! {
     // 两颗星：AI 审查的入口
     Sparkle "sparkle" "M10 3l1.6 4.4L16 9l-4.4 1.6L10 15l-1.6-4.4L4 9l4.4-1.6zM18 14l.9 2.1L21 17l-2.1.9L18 20l-.9-2.1L15 17l2.1-.9z",
     Folder "folder" "M3 7V5a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+    // AI 审查的警示框和「没有新问题」的绿条
+    Alert "alert" "M12 3 2 20h20zM12 10v4M12 17h.01",
+    Check "check" "m5 12 5 5 9-10",
 }
 
 /// 图标元素；颜色跟着传入的颜色走（相当于 CSS 的 currentColor）
