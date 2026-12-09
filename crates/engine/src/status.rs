@@ -1,5 +1,6 @@
 use crate::{Repo, Result};
 use serde::Serialize;
+use std::collections::HashMap;
 
 #[derive(Serialize, Debug, PartialEq, Clone)]
 pub struct Entry {
@@ -48,6 +49,70 @@ pub(crate) fn parse(out: &str) -> Vec<Entry> {
         });
     }
     entries
+}
+
+/// 本地更改列表里每个文件的增删行数，两侧分开：已暂存（暂存区比 HEAD）和未暂存（工作区比暂存区）；
+/// 未跟踪的文件算作全部新增。二进制文件和超过 1 MB 的未跟踪文件没有。只是列表上的装饰，git 出错时就是空的
+#[derive(Default, Clone)]
+pub struct LineCounts {
+    pub staged: HashMap<String, (u32, u32)>,
+    pub unstaged: HashMap<String, (u32, u32)>,
+}
+
+pub fn line_counts(repo: &Repo, entries: &[Entry]) -> LineCounts {
+    // 哪一侧没有已跟踪的文件就不起那条 git，干净的仓库一个进程也不起
+    let numstat = |needed: bool, args: &[&str]| {
+        if !needed {
+            return HashMap::new();
+        }
+        repo.git(args).map(|out| parse_numstat(&String::from_utf8_lossy(&out))).unwrap_or_default()
+    };
+    let any_staged = entries.iter().any(|e| e.staged.is_some());
+    let any_unstaged = entries.iter().any(|e| e.unstaged.is_some_and(|c| c != '?'));
+    // 两条 git 同时跑：这台机器每起一个 git 进程就要几十毫秒
+    std::thread::scope(|s| {
+        let staged = s.spawn(|| numstat(any_staged, &["diff", "--cached", "--numstat", "-z", "-M"]));
+        let mut unstaged = numstat(any_unstaged, &["diff", "--numstat", "-z", "--no-renames"]);
+        for e in entries.iter().filter(|e| e.unstaged == Some('?')) {
+            if let Some(n) = new_file_lines(repo, &e.path) {
+                unstaged.insert(e.path.clone(), (n, 0));
+            }
+        }
+        LineCounts { staged: staged.join().unwrap_or_default(), unstaged }
+    })
+}
+
+/// `--numstat -z`：`增\t删\t路径\0`，重命名是 `增\t删\t\0旧路径\0新路径\0`（按新路径记）；二进制文件的增删写 `-`，跳过
+fn parse_numstat(out: &str) -> HashMap<String, (u32, u32)> {
+    let mut fields = out.split('\0');
+    let mut counts = HashMap::new();
+    while let Some(stat) = fields.next().filter(|f| !f.is_empty()) {
+        let mut parts = stat.splitn(3, '\t');
+        let (added, deleted) = (parts.next().and_then(|n| n.parse().ok()), parts.next().and_then(|n| n.parse().ok()));
+        let path = match parts.next().unwrap_or_default() {
+            "" => fields.nth(1).unwrap_or_default(),
+            path => path,
+        };
+        if let Some(lines) = added.zip(deleted) {
+            counts.insert(path.to_owned(), lines);
+        }
+    }
+    counts
+}
+
+/// 未跟踪文件的行数：最后一行没有换行也算一行
+fn new_file_lines(repo: &Repo, path: &str) -> Option<u32> {
+    const MAX: u64 = 1 << 20;
+    let file = repo.path.join(path);
+    if std::fs::metadata(&file).ok()?.len() > MAX {
+        return None;
+    }
+    let bytes = std::fs::read(&file).ok()?;
+    if crate::looks_binary(&bytes) {
+        return None;
+    }
+    let breaks = bytes.iter().filter(|&&b| b == b'\n').count();
+    Some((breaks + usize::from(bytes.last().is_some_and(|&b| b != b'\n'))) as u32)
 }
 
 /// 路径走 stdin 传给 git，不受命令行长度限制。
@@ -126,5 +191,14 @@ mod tests {
         );
         assert_eq!(e[2].old_path.as_deref(), Some("旧名.txt"));
         assert!(e[3].conflicted);
+    }
+
+    #[test]
+    fn numstat_keys_renames_by_new_path_and_skips_binary() {
+        let out = ["3\t1\tsrc/a.rs", "0\t2\t", "旧名.txt", "新名.txt", "-\t-\tlogo.png", ""].join("\0");
+        let counts = parse_numstat(&out);
+        assert_eq!(counts.get("src/a.rs"), Some(&(3, 1)));
+        assert_eq!(counts.get("新名.txt"), Some(&(0, 2)));
+        assert_eq!(counts.len(), 2);
     }
 }

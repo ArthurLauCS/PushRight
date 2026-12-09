@@ -164,6 +164,8 @@ pub struct ScopeFile {
     pub too_large: bool,
     /// 未跟踪的符号链接，或链接目录里的文件：只列出，不读它指向的内容，也不发给 AI
     pub symlink: bool,
+    /// 新增、删除的行数，文件列表上显示；二进制、太大或被截断的 diff 没有
+    pub lines: Option<(u32, u32)>,
     pub blocks: Vec<Block>,
 }
 
@@ -325,6 +327,7 @@ fn new_file(repo: &Repo, path: &str) -> ScopeFile {
     if lines.len() > MAX_NEW_LINES {
         f.too_large = true;
     } else if !lines.is_empty() {
+        f.lines = Some((lines.len() as u32, 0));
         let header = format!("@@ -0,0 +1,{} @@", lines.len());
         // 和 git diff 一样标出末尾没有换行：`git add` 之后还是同一个指纹
         if !text.ends_with('\n') {
@@ -357,7 +360,7 @@ pub fn files(repo: &Repo, r: &Resolved, untracked: bool) -> Result<Vec<ScopeFile
             None => display(repo, r, &c.path, c.old_path.as_deref(), false, Options { context: Some(3), ignore_ws: false })?,
         };
         let blocks = if d.binary || d.too_large { Vec::new() } else { blocks_of(&c.path, &d) };
-        out.push(ScopeFile { status: c.status, path: c.path, old_path: c.old_path, binary: d.binary, too_large: d.too_large, blocks, ..Default::default() });
+        out.push(ScopeFile { status: c.status, path: c.path, old_path: c.old_path, binary: d.binary, too_large: d.too_large, lines: d.counts(), blocks, ..Default::default() });
     }
     if untracked && r.right.is_none() {
         let listed = repo.git(&["ls-files", "--others", "--exclude-standard", "-z"])?;

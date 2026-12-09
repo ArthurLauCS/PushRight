@@ -1,5 +1,5 @@
 use crate::{decode, err, git_at, ops::safe, Repo, Result};
-use crate::detail::{parse_name_status, FileChange};
+use crate::detail::{parse_raw_numstat, FileChange};
 use serde::Serialize;
 use std::path::Path;
 
@@ -19,8 +19,8 @@ pub fn compare(repo: &Repo, left: &str, right: &str, common_base: bool) -> Resul
     let mut left = revision(repo, left)?;
     let right = revision(repo, right)?;
     if common_base { left = merge_base(repo, &left, &right)?; }
-    let out = repo.git(&["diff", "--name-status", "-z", "-M", &left, &right, "--"])?;
-    Ok(Comparison { left, right, files: parse_name_status(&decode(&out)) })
+    let out = repo.git(&["diff", "--raw", "--numstat", "-z", "-M", &left, &right, "--"])?;
+    Ok(Comparison { left, right, files: parse_raw_numstat(&decode(&out)) })
 }
 
 /// 两个提交的共同祖先
