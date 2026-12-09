@@ -2,7 +2,7 @@
 //! 文案末尾的 git 命令、分隔线、可点掉的筛选条件。
 
 use crate::icons::{icon, Icon};
-use crate::theme::{alpha, palette, CONTROL_SM, FS_SM, MONO, R_MD};
+use crate::theme::{alpha, palette, Palette, CONTROL_SM, FS_BASE, FS_SM, HEAD_H, R_LG, R_MD};
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, App, ClickEvent, ElementId, Hsla, Pixels, SharedString, Window};
 use gpui_component::tooltip::Tooltip;
@@ -15,7 +15,7 @@ pub fn label(text: &str, show_cmd: bool) -> AnyElement {
         Some((name, cmd)) => {
             let row = div().flex().items_baseline().min_w_0().child(name.to_owned());
             if show_cmd {
-                row.child(div().ml(px(8.)).font_family(MONO).text_size(FS_SM).opacity(0.7).child(cmd.to_owned())).into_any_element()
+                row.child(div().ml(px(8.)).text_size(FS_SM).opacity(0.7).child(cmd.to_owned())).into_any_element()
             } else {
                 row.into_any_element()
             }
@@ -138,11 +138,13 @@ impl RenderOnce for Btn {
         let h = self.height.unwrap_or(if self.small { CONTROL_SM } else { px(28.) });
         // 停用的主按钮按普通按钮画，强调色只留给能点的按钮；字重不变，启用时宽度不跳
         let primary = self.primary && !self.disabled;
+        // 无边框的按钮平时用淡色，开着的铺选中底、描强调色细边
         let (bg, fg, border) = match (primary, self.danger, self.quiet, self.on) {
             (true, true, ..) => (p.red, p.on_danger, p.red),
             (true, false, ..) => (p.accent, p.on_accent, p.accent),
-            (_, _, _, true) => (p.raised, p.text, p.muted),
-            (_, _, true, _) => (alpha(p.bg, 0.), p.text, alpha(p.bg, 0.)),
+            (_, _, _, true) => (p.selection, p.text, p.accent_border),
+            (_, true, ..) => (alpha(p.bg, 0.), p.red_text, p.border),
+            (_, _, true, _) => (alpha(p.bg, 0.), p.muted, alpha(p.bg, 0.)),
             _ => (p.raised, p.text, p.border),
         };
         let mut el = div()
@@ -180,12 +182,12 @@ impl RenderOnce for Btn {
         }
         let (danger, quiet, on) = (self.danger, self.quiet, self.on);
         el = el.cursor_pointer().hover(move |s| match (primary, danger, quiet, on) {
-            // 主操作提亮一档；危险操作描红；无边框的只铺一层悬停色
-            (true, ..) => s.opacity(0.92),
-            (_, true, ..) => s.border_color(p.red).text_color(p.red),
+            // 主操作提亮一档；危险操作描红、铺一层红淡底；无边框的只铺一层悬停色
+            (true, ..) => s.opacity(0.9),
+            (_, true, ..) => s.border_color(p.red).bg(alpha(p.red, p.tint)),
             (_, _, _, true) => s,
-            (_, _, true, _) => s.bg(p.hover),
-            _ => s.border_color(p.border),
+            (_, _, true, _) => s.bg(p.hover).text_color(p.text),
+            _ => s.bg(p.hover).border_color(p.border_strong),
         });
         if let Some(f) = self.on_click {
             el = el.on_click(move |e, window, cx| {
@@ -200,6 +202,43 @@ impl RenderOnce for Btn {
 /// 竖分隔线（按钮组之间）
 pub fn sep(cx: &App) -> impl IntoElement {
     div().w(px(1.)).h(px(16.)).mx(px(4.)).flex_none().bg(palette(cx).border)
+}
+
+/// 浮在窗口底色上的一块面板：圆角、细边、内容裁在圆角里。并排的面板之间留 `theme::GAP`
+pub fn pane(p: &Palette) -> gpui::Div {
+    div().flex().flex_col().min_w_0().min_h_0().overflow_hidden().bg(p.bg).border_1().border_color(p.border).rounded(R_LG)
+}
+
+/// 面板顶上的标题栏：同一页并排的几栏都用它，底边连成一条线
+pub fn pane_head(p: &Palette) -> gpui::Div {
+    div().flex().flex_none().items_center().gap(px(8.)).h(HEAD_H).px(px(12.)).bg(p.surface).border_b_1().border_color(p.border).text_size(FS_BASE)
+}
+
+/// 选中行左边 3px 的强调色轨，上下各缩 5px，跟着圆角行走。所在行要 `.relative()`
+pub fn rail(p: &Palette) -> impl IntoElement {
+    div().absolute().left_0().top(px(5.)).bottom(px(5.)).w(px(3.)).rounded(px(2.)).bg(p.accent)
+}
+
+/// 状态字母的颜色：新增和未跟踪绿，删除和冲突红，重命名 / 复制蓝，其余（修改、类型变化）橙；
+/// 冲突列表里已解决的 ✓ 绿、未解决的 ! 红
+pub fn status_color(status: char, p: &Palette) -> Hsla {
+    match status {
+        'A' | '?' | '✓' => p.green_text,
+        'D' | 'U' | '!' => p.red_text,
+        'R' | 'C' => p.blue_text,
+        _ => p.orange_text,
+    }
+}
+
+/// 增删的行数：绿色 +N、红色 −M，为 0 的一边不写
+pub fn change_counts(added: u32, deleted: u32, p: &Palette) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(6.))
+        .text_size(FS_SM)
+        .when(added > 0, |s| s.child(div().text_color(p.green_text).child(format!("+{added}"))))
+        .when(deleted > 0, |s| s.child(div().text_color(p.red_text).child(format!("−{deleted}"))))
 }
 
 /// 可点掉的筛选条件：提交图的作者聚焦、分支筛选

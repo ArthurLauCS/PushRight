@@ -4,7 +4,7 @@
 //! 缓存、记忆、历史在引擎的 ai::store，存在应用数据目录；「需 AI 复核」和导出写工作区的 .ai-review/current.md。
 
 use crate::diff_view::{self, DiffPrefs, DiffView, Frame, Mode, Pager};
-use crate::file_tree::{file_icon, file_list_bar, filter_input, folder_row, indent, tree_rows, TreeRow};
+use crate::file_tree::{file_list_bar, file_row, filter_input, folder_row, tree_rows, FileRow, TreeRow};
 use crate::git::{self, Session};
 use crate::i18n::{ai::Ai, error_text, t, I18n, Locale};
 use crate::icons::{icon, Icon};
@@ -12,9 +12,9 @@ use crate::layout::{self, layout, Key};
 use crate::repo_view::RepoView;
 use crate::revision_picker::{Picked, RevisionPicker};
 use crate::store as prefs_store;
-use crate::theme::{alpha, palette, Palette, DISPLAY, FS_MD, FS_SM, LH_BODY, MONO, PROSE, R_MD, R_SM};
+use crate::theme::{alpha, palette, Palette, FS_MD, FS_SM, GAP, LH_BODY, R_MD, R_SM};
 use crate::time::fmt_time;
-use crate::ui::{btn, sep, Btn};
+use crate::ui::{btn, pane, pane_head, sep, Btn};
 use engine::ai::backend::{failure, Client, Config, Failure, Failures, Provider, MAX_FILE_FAILURES};
 use engine::ai::ignore::{self, Ignore};
 use engine::ai::prompt::{self, FileInput, Lang, Memory, ReviewFile};
@@ -141,10 +141,9 @@ fn marks(s: &str) -> (String, Vec<(Range<usize>, Mark)>) {
     (out, spans)
 }
 
-/// AI 写的一段话：`**重点**` 用所在区域的语义色加粗、垫一层同色淡底，反引号代码换等宽字体、垫一层灰底
+/// AI 写的一段话：`**重点**` 用所在区域的语义色加粗、垫一层同色淡底，反引号代码垫一层灰底
 fn rich(text: &str, color: Hsla, p: &Palette) -> StyledText {
     let (plain, spans) = marks(text);
-    let fonts: Vec<(Range<usize>, SharedString)> = spans.iter().filter(|(_, m)| *m == Mark::Code).map(|(r, _)| (r.clone(), MONO.into())).collect();
     let styles = spans.into_iter().map(|(r, m)| {
         let style = match m {
             Mark::Strong => HighlightStyle { color: Some(color), font_weight: Some(FontWeight::BOLD), background_color: Some(soft(color)), ..Default::default() },
@@ -152,12 +151,12 @@ fn rich(text: &str, color: Hsla, p: &Palette) -> StyledText {
         };
         (r, style)
     });
-    StyledText::new(plain).with_highlights(styles).with_font_family_overrides(fonts)
+    StyledText::new(plain).with_highlights(styles)
 }
 
 /// 一段 AI 写的话：正文字体、段落行高
 fn prose(text: &str, color: Hsla, p: &Palette) -> Div {
-    div().min_w_0().font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(rich(text, color, p))
+    div().min_w_0().text_size(FS_MD).line_height(relative(LH_BODY)).child(rich(text, color, p))
 }
 
 /// 细项位置里的行号范围：`a.rs:L15-L16`、`a.rs:L5, L8`、`a.rs:12`、`L42`；只写了函数名时为空
@@ -188,51 +187,37 @@ fn dot(color: Hsla, hollow: bool) -> Div {
     if hollow { d.border_1().border_color(color) } else { d.bg(color) }
 }
 
-/// 风险标签：圆点加等级名，语义色字、淡底、描边
+/// 风险标签：圆点加等级名，语义色粗体字
 fn level_tag(p: &Palette, r: Option<Risk>, text: &str) -> Div {
     let (c, ink) = tone(p, r);
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(4.))
-        .px(px(6.))
-        .rounded(R_SM)
-        .border_1()
-        .border_color(edge(c))
-        .bg(soft(c))
-        .text_size(FS_SM)
-        .font_weight(FontWeight::BOLD)
-        .text_color(ink)
-        .child(div().flex_none().size(px(6.)).rounded_full().bg(c))
-        .child(text.to_owned())
+    div().flex().flex_none().items_center().gap(px(5.)).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(ink).child(div().flex_none().size(px(6.)).rounded_full().bg(c)).child(text.to_owned())
 }
 
-/// 「改之前 → 为什么改」对比区：改之前灰标、字弱化；为什么改绿标，每条前一个绿色 ›，重点绿色
+/// 「改之前 → 为什么改」对比区：浅底、无描边；改之前灰字，为什么改绿字、每条前一个绿色 ›，重点绿色
 fn intent_box(x: &Analysis, p: &Palette, a: &Ai) -> Option<Div> {
     if x.before.is_empty() && x.why.is_empty() {
         return None;
     }
     // 两个标签一样宽，右边的文字对齐成一列
-    let label = |text: &str| div().flex_none().w(px(64.)).mt(px(3.)).flex().justify_center().rounded(R_SM).border_1().text_size(FS_SM).font_weight(FontWeight::BOLD).child(text.to_owned());
-    let mut b = div().flex().flex_col().gap(px(8.)).px(px(10.)).py(px(8.)).rounded(R_SM).border_1().border_color(p.border).bg(p.surface);
+    let label = |text: &str| div().flex_none().w(px(64.)).mt(px(3.)).text_size(FS_SM).font_weight(FontWeight::BOLD).child(text.to_owned());
+    let mut b = div().flex().flex_col().gap(px(8.)).px(px(11.)).py(px(9.)).rounded(R_MD).bg(p.surface);
     if !x.before.is_empty() {
         let mut text = div().flex().flex_col().flex_1().min_w_0().gap(px(2.)).child(prose(&x.before, p.text, p).text_color(p.muted));
         if x.basis == "background" {
             text = text.child(div().text_size(FS_SM).text_color(p.muted).child(a.from_background));
         }
-        b = b.child(div().flex().items_start().gap(px(8.)).child(label(a.before).border_color(p.border).bg(p.raised).text_color(p.muted)).child(text));
+        b = b.child(div().flex().items_start().gap(px(8.)).child(label(a.before).text_color(p.muted)).child(text));
     }
     if !x.why.is_empty() {
         let list = div().flex().flex_col().flex_1().min_w_0().gap(px(4.)).children(x.why.iter().map(|w| {
             div().flex().gap(px(6.)).child(div().flex_none().font_weight(FontWeight::BOLD).text_size(FS_MD).line_height(relative(LH_BODY)).text_color(p.green).child("›")).child(prose(w, p.green_text, p).flex_1().text_color(p.text))
         }));
-        b = b.child(div().flex().items_start().gap(px(8.)).child(label(a.why).border_color(edge(p.green)).bg(soft(p.green)).text_color(p.green_text)).child(list));
+        b = b.child(div().flex().items_start().gap(px(8.)).child(label(a.why).text_color(p.green_text)).child(list));
     }
     Some(b)
 }
 
-/// 可能的新问题：有风险时按最重的等级整框着色（高红、中橙、契约蓝、低绿）并标出条数，每条带等级标签、重点按它的等级着色；
+/// 可能的新问题：有风险时按最重的等级铺淡底、左边一条色条（高红、中橙、契约蓝、低绿）并标出条数，每条带等级标签、重点按它的等级着色；
 /// 没有风险时收成一行绿条
 fn risk_box(x: &Analysis, p: &Palette, a: &Ai) -> AnyElement {
     let Some(top) = x.risk() else {
@@ -240,11 +225,9 @@ fn risk_box(x: &Analysis, p: &Palette, a: &Ai) -> AnyElement {
             .flex()
             .items_center()
             .gap(px(6.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(R_SM)
-            .border_1()
-            .border_color(edge(p.green))
+            .px(px(11.))
+            .py(px(7.))
+            .rounded(R_MD)
             .bg(soft(p.green))
             .text_size(FS_SM)
             .font_weight(FontWeight::BOLD)
@@ -254,12 +237,11 @@ fn risk_box(x: &Analysis, p: &Palette, a: &Ai) -> AnyElement {
             .into_any_element();
     };
     let (color, ink) = tone(p, Some(top));
-    let (outer, inner) = boxed(color, px(3.), edge(color), soft(color));
-    let head = div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(4.)).border_b_1().border_color(edge(color)).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(ink).child(icon(Icon::Alert, px(14.), ink)).child((a.risks_count)(x.risks.len()));
-    let list = div().flex().flex_col().gap(px(6.)).px(px(10.)).py(px(8.)).children(x.risks.iter().map(|r| {
+    let head = div().flex().items_center().gap(px(6.)).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(ink).child(icon(Icon::Alert, px(14.), ink)).child((a.risks_count)(x.risks.len()));
+    let list = x.risks.iter().map(|r| {
         div().flex().items_start().gap(px(8.)).child(level_tag(p, Some(r.level), a.levels[r.level.index()]).mt(px(3.))).child(prose(&r.text, tone(p, Some(r.level)).1, p).flex_1().text_color(p.text))
-    }));
-    outer.child(inner.child(head).child(list)).into_any_element()
+    });
+    div().flex().flex_col().gap(px(6.)).pl(px(10.)).pr(px(11.)).py(px(8.)).rounded_r(R_MD).border_l_2().border_color(color).bg(soft(color)).child(head).children(list).into_any_element()
 }
 
 /// 小标签：浅灰底、描边（「改之前」、细项的依据）
@@ -272,15 +254,13 @@ fn chip(id: impl Into<ElementId>) -> Stateful<Div> {
     div().id(id).flex().items_center().gap(px(4.)).h(px(22.)).px(px(8.)).rounded(R_SM).border_1().text_size(FS_SM)
 }
 
-/// 框里标题栏的右上圆角：框的 R_MD 减去 1px 描边
-const R_HEAD: Pixels = px(5.);
+/// 块里标题栏的上圆角：块的 R_MD 减去 1px 描边
+const R_HEAD: Pixels = px(6.);
 
-/// 左边一条色条代替左边框的框（改动卡片、概览框、警示框、发现卡片）：其余三边是 `border` 色。
-/// 框里第一行带底色的标题栏要自己配 `rounded_tr(R_HEAD)`，不然方角盖到圆角外面
-fn boxed(bar: Hsla, bar_w: Pixels, border: Hsla, bg: Hsla) -> (Div, Div) {
-    let outer = div().flex().min_w_0().child(div().flex_none().w(bar_w).bg(bar).rounded_l(R_MD));
-    let inner = div().flex().flex_col().flex_1().min_w_0().bg(bg).border_t_1().border_r_1().border_b_1().border_color(border).rounded_r(R_MD);
-    (outer, inner)
+/// 右栏里的一块（改动卡片、概览、结论、发现）：单层圆角块、描边一圈，里面不套第二层框。
+/// 块里第一行带底色的标题栏要自己配 `rounded_t(R_HEAD)`，不然方角盖到圆角外面
+fn boxed(border: Hsla, bg: Hsla) -> Div {
+    div().flex().flex_col().min_w_0().mx(px(12.)).mb(px(10.)).rounded(R_MD).border_1().border_color(border).bg(bg)
 }
 
 /// 框的标题栏：语义色淡底，左边图标加标题（语义色字），右边一段灰色小字。
@@ -297,9 +277,9 @@ fn box_head(p: &Palette, icon_name: Icon, title: impl IntoElement, meta: Option<
         .bg(soft(color))
         .border_b_1()
         .border_color(edge(color))
-        .rounded_tr(R_HEAD)
+        .rounded_t(R_HEAD)
         .child(div().flex().flex_grow(1.).min_w_0().items_start().gap(px(6.)).text_color(text).child(div().flex_none().pt(px(2.)).child(icon(icon_name, px(14.), text))).child(div().min_w_0().child(title)))
-        .children(meta.map(|m| div().flex_none().font_family(MONO).text_size(FS_SM).text_color(p.muted).child(m)))
+        .children(meta.map(|m| div().flex_none().text_size(FS_SM).text_color(p.muted).child(m)))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -327,7 +307,7 @@ enum FileState {
 struct FileItem {
     path: String,
     status: char,
-    untracked: bool,
+    lines: Option<(u32, u32)>,
     state: FileState,
     /// 开着「忽略匹配文件」、路径命中忽略规则
     ignored: bool,
@@ -854,7 +834,7 @@ impl AiReview {
                 Box::new(move || scope::page(&session.repo, &r, &f.path, f.old_path.as_deref(), f.untracked, skip, opts))
             })
         };
-        let path = f.path.clone();
+        let (path, status) = (f.path.clone(), f.status);
         git::bg(
             cx,
             move || scope::display(&session.repo, &r, &f.path, f.old_path.as_deref(), f.untracked, opts),
@@ -866,7 +846,10 @@ impl AiReview {
                 let reveal = std::mem::take(&mut this.pending_reveal);
                 match result {
                     Ok(d) => {
-                        this.diff.update(cx, |v, cx| v.set(Some(d), &path, Mode::Readonly, Some(pager), None, None, cx));
+                        this.diff.update(cx, |v, cx| {
+                            v.status = Some(status);
+                            v.set(Some(d), &path, Mode::Readonly, Some(pager), None, None, cx)
+                        });
                         // 重新读的同一个文件（改了显示方式、文件又改了）照样框着点中的块
                         this.show_frame(reveal, cx);
                     }
@@ -1361,7 +1344,8 @@ impl AiReview {
         for (i, k) in kinds.into_iter().enumerate() {
             seg = seg.child(btn(("ai-scope", i)).small().text(a.scopes[i]).on(kind == k).tip(a.scope_tips[i]).on_click(cx.listener(move |this, _, _, cx| this.set_kind(k, cx))));
         }
-        let mut bar = div().flex().flex_none().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).bg(p.surface).border_b_1().border_color(p.border).child(seg);
+        // 页面顶上的一排范围和操作，直接放在底色上，和下面三栏隔开一道缝
+        let mut bar = div().flex().flex_none().flex_wrap().items_center().gap(px(8.)).px(px(4.)).pb(GAP).child(seg);
         if kind != Kind::Worktree {
             bar = bar
                 .child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(a.target))
@@ -1387,7 +1371,7 @@ impl AiReview {
                 this.show_files = !this.show_files;
                 cx.notify();
             })))
-            .child(tool("ai-toggle-panel", Icon::Sparkle, a.toggle_panel, self.show_panel).on_click(cx.listener(|this, _, _, cx| {
+            .child(tool("ai-toggle-panel", Icon::Review, a.toggle_panel, self.show_panel).on_click(cx.listener(|this, _, _, cx| {
                 this.show_panel = !this.show_panel;
                 cx.notify();
             })))
@@ -1397,15 +1381,7 @@ impl AiReview {
     fn file_row(&mut self, f: &FileItem, depth: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx).clone();
         let a = ai(cx);
-        let selected = self.selected.as_deref() == Some(&f.path);
-        let name = if depth.is_some() { f.path.rsplit('/').next().unwrap_or(&f.path).to_owned() } else { f.path.clone() };
-        let status_color = match f.status {
-            'A' | '?' => p.diff_added,
-            'D' => p.diff_deleted,
-            'R' | 'C' => p.accent,
-            _ => p.orange,
-        };
-        // 没分析过的被忽略文件标「已忽略」，标记是一道短横；分析过的照常显示风险 / 复核标记，只是文件名变灰
+        // 没分析过的被忽略文件标「已忽略」，标记是一道短横；分析过的照常显示风险 / 复核标记，只是文件名变灰。标记的名字在悬停提示里
         let ignored_mark = f.ignored && shows_ignored(&f.state, f.error.is_some());
         let (mark, label, tip): (gpui::Div, String, String) = match f.state.clone() {
             _ if ignored_mark => (div().flex_none().w(px(8.)).h(px(2.)).bg(p.muted), a.state_ignored.into(), a.state_ignored_tip.into()),
@@ -1417,29 +1393,22 @@ impl AiReview {
             FileState::Running => (dot(p.text, false), a.state_running.into(), String::new()),
             FileState::Queued => (dot(p.text, true), a.state_queued.into(), String::new()),
             FileState::Recheck => (dot(p.accent, false).rounded(px(0.)), a.state_recheck.into(), a.recheck.into()),
-            FileState::Done(r) => (dot(r.map_or(p.muted, |r| tone(&p, Some(r)).0), false).rounded(px(4.)), r.map_or(a.no_risk.into(), |r| a.levels_short[r.index()].into()), r.map_or(a.no_risk.into(), |r| a.levels[r.index()].into())),
+            FileState::Done(r) => (dot(r.map_or(p.muted, |r| tone(&p, Some(r)).0), false).rounded(px(2.)), r.map_or(a.no_risk.into(), |r| a.levels_short[r.index()].into()), r.map_or(a.no_risk.into(), |r| a.levels[r.index()].into())),
         };
         let path = f.path.clone();
-        let tip: SharedString = if tip.is_empty() { f.path.clone().into() } else { format!("{} · {tip}", f.path).into() };
-        div()
-            .id(SharedString::from(format!("ai-file-{}", f.path)))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .h(px(24.))
-            .pl(depth.map_or(px(12.), |d| indent(d) - px(8.)))
-            .pr(px(14.))
-            .text_size(FS_SM)
-            .when(selected, |s| s.bg(p.selection))
-            .when(!selected, |s| s.hover(|s| s.bg(p.hover)))
-            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| this.select(path.clone(), cx)))
-            .child(div().flex_none().w(px(12.)).font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_color(if f.ignored { p.muted } else { status_color }).child(if f.untracked { "U".to_owned() } else { f.status.to_string() }))
-            .child(div().flex_none().when(f.ignored, |d| d.opacity(0.5)).child(file_icon(&f.path, px(14.), cx)))
-            .child(div().flex_1().min_w_0().truncate().font_family(MONO).when(f.ignored, |d| d.text_color(p.muted)).child(name))
-            .child(div().flex().flex_none().items_center().gap(px(4.)).text_color(p.muted).child(mark).child(label))
-            .into_any_element()
+        let note = if tip.is_empty() || tip == label { label } else { format!("{label} · {tip}") };
+        let row = FileRow {
+            id: format!("ai-file-{}", f.path).into(),
+            path: f.path.clone(),
+            old_path: None,
+            status: f.status,
+            depth,
+            selected: self.selected.as_deref() == Some(&f.path),
+            lines: f.lines,
+            dim: f.ignored,
+            note: Some(note),
+        };
+        file_row(row, None, Some(mark.into_any_element()), None, cx).on_click(cx.listener(move |this, _, _, cx| this.select(path.clone(), cx))).into_any_element()
     }
 
     fn render_files(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -1449,7 +1418,7 @@ impl AiReview {
         let (rules, skip) = self.rules(cx);
         let files: Vec<FileItem> = {
             let s = self.store.lock().unwrap();
-            self.files.iter().filter(|f| query.is_empty() || f.path.to_lowercase().contains(&query)).map(|f| FileItem { path: f.path.clone(), status: f.status, untracked: f.untracked, state: self.state(f, &s), ignored: skip && rules.matches(&f.path), error: self.outcomes.get(&f.path).and_then(|o| o.failure()).map(str::to_owned) }).collect()
+            self.files.iter().filter(|f| query.is_empty() || f.path.to_lowercase().contains(&query)).map(|f| FileItem { path: f.path.clone(), status: f.status, lines: f.lines, state: self.state(f, &s), ignored: skip && rules.matches(&f.path), error: self.outcomes.get(&f.path).and_then(|o| o.failure()).map(str::to_owned) }).collect()
         };
         let me = cx.entity().downgrade();
         let fold = move |open: bool, cx: &mut App| {
@@ -1475,7 +1444,7 @@ impl AiReview {
                             Some(f) => this.file_row(f, tree.then_some(row.depth), cx),
                             None => {
                                 let key = row.key.clone();
-                                folder_row(format!("ai-folder-{}", row.key).into(), &row.key, &row.name, row.items.len(), row.open, row.depth, true, cx)
+                                folder_row(format!("ai-folder-{}", row.key).into(), &row.name, row.items.len(), row.open, row.depth, None, cx)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !this.closed.remove(&key) {
                                             this.closed.insert(key.clone());
@@ -1501,17 +1470,12 @@ impl AiReview {
         } else {
             (t.files)(self.files.len())
         };
-        div()
-            .flex()
-            .flex_col()
+        pane(&p)
             .flex_none()
             .w(px(width))
-            .min_w_0()
-            .py(px(8.))
-            .bg(p.surface)
-            .child(div().mx(px(12.)).mb(px(4.)).text_size(FS_SM).text_color(p.muted).child(head))
-            .when(!self.error.is_empty(), |s| s.child(div().mx(px(12.)).mb(px(4.)).text_size(FS_SM).text_color(p.red).child(error_text(cx, &self.error))))
-            .child(self.ignore_toggle(&rules, skip, cx))
+            .child(pane_head(&p).child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(head)))
+            .when(!self.error.is_empty(), |s| s.child(div().mx(px(12.)).mt(px(8.)).text_size(FS_SM).text_color(p.red).child(error_text(cx, &self.error))))
+            .child(div().pt(px(8.)).child(self.ignore_toggle(&rules, skip, cx)))
             .child(file_list_bar(&self.filter, fold, cx))
             .child(div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll))
             .into_any_element()
@@ -1561,10 +1525,10 @@ impl AiReview {
         let mark = self.store.lock().unwrap().mark(&fp);
         let active = live && self.active.as_deref() == Some(&fp);
         let risk = analysis.and_then(|x| x.risk());
-        let id_chip = div().flex_none().px(px(6.)).rounded(R_SM).border_1().font_family(MONO).text_size(FS_SM).font_weight(FontWeight::BOLD).child((a.block)(n, &block.range()));
+        let id_chip = div().flex_none().px(px(6.)).rounded(R_SM).border_1().text_size(FS_SM).font_weight(FontWeight::BOLD).child((a.block)(n, &block.range()));
         let id_chip = if active { id_chip.bg(p.accent).border_color(p.accent).text_color(p.on_accent) } else { id_chip.bg(p.raised).border_color(p.border).text_color(p.text) };
-        let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).border_b_1().rounded_tr(R_HEAD).text_size(FS_SM).child(id_chip);
-        head = if active { head.bg(soft(p.accent)).border_color(edge(p.accent)) } else { head.bg(p.surface).border_color(p.border) };
+        let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).border_b_1().rounded_t(R_HEAD).text_size(FS_SM).child(id_chip);
+        head = if active { head.bg(p.accent_soft).border_color(p.accent_border) } else { head.bg(p.surface).border_color(p.border) };
         if analysis.is_some() {
             head = head.child(level_tag(&p, risk, risk.map_or(a.no_risk, |r| a.levels[r.index()])));
         }
@@ -1573,7 +1537,7 @@ impl AiReview {
             head = head.child(div().flex().flex_none().items_center().gap(px(4.)).font_weight(FontWeight::BOLD).text_color(p.accent).child(dot(p.accent, true)).child(a.framed));
         }
         if !live {
-            head = head.child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(p.muted).child(path.to_owned()));
+            head = head.child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(path.to_owned()));
         }
         head = head.child(div().flex_1());
         if live && analysis.is_some() {
@@ -1595,7 +1559,7 @@ impl AiReview {
         match analysis {
             None => body = body.child(div().text_size(FS_SM).text_color(p.muted).child(a.block_missing)),
             Some(x) => {
-                body = body.child(div().min_w_0().font_family(DISPLAY).text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&x.title, p.text, &p)));
+                body = body.child(div().min_w_0().text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&x.title, p.text, &p)));
                 body = body.children(intent_box(x, &p, a));
                 if !x.details.is_empty() {
                     let title = if live { a.details_live } else { a.details };
@@ -1615,24 +1579,20 @@ impl AiReview {
         if !live {
             // 历史里看不到 diff：放几行改动当上下文
             let lines: Vec<String> = block.lines.iter().filter(|l| l.starts_with(['+', '-'])).take(8).cloned().collect();
-            body = body.child(div().p(px(8.)).rounded(R_SM).bg(p.surface).font_family(MONO).text_size(FS_SM).children(lines.into_iter().map(|l| {
+            body = body.child(div().p(px(8.)).rounded(R_MD).bg(p.surface).text_size(FS_SM).children(lines.into_iter().map(|l| {
                 let color = if l.starts_with('+') { p.diff_added } else { p.diff_deleted };
                 div().min_w_0().truncate().text_color(color).child(l)
             })));
         }
-        let bar = if active { p.accent } else if analysis.is_some() { tone(&p, risk).0 } else { p.border };
-        let (outer, inner) = boxed(bar, px(if active { 4. } else { 3. }), if active { p.accent } else { p.border }, p.bg);
-        let group = SharedString::from(format!("ai-card-{n}-{fp}"));
         let path = path.to_owned();
-        outer
-            .id(group.clone())
-            .group(group.clone())
-            .mx(px(12.))
-            .mb(px(10.))
+        boxed(if active { p.accent_border } else { p.border }, p.bg)
+            .id(SharedString::from(format!("ai-card-{n}-{fp}")))
+            .when(live && !active, |s| s.hover(|s| s.border_color(p.border_strong)))
             .when(live, |s| {
                 s.cursor_pointer().tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(a.reveal_tip).build(window, cx)).on_click(cx.listener(move |this, _, _, cx| this.reveal(path.clone(), fp.clone(), None, cx)))
             })
-            .child(inner.when(live && !active, |s| s.group_hover(group, |s| s.border_color(p.muted))).child(head).child(body))
+            .child(head)
+            .child(body)
             .into_any_element()
     }
 
@@ -1642,7 +1602,7 @@ impl AiReview {
         let on = live && self.active.as_deref() == Some(fp) && self.focus == Some(k);
         let mut top = div().flex().flex_wrap().items_center().gap(px(6.)).text_size(FS_SM);
         if !d.at.is_empty() {
-            let loc = div().min_w_0().px(px(6.)).rounded(R_SM).border_1().font_family(MONO).font_weight(FontWeight::BOLD).child(d.at.clone());
+            let loc = div().min_w_0().px(px(6.)).rounded(R_SM).border_1().font_weight(FontWeight::BOLD).child(d.at.clone());
             top = top.child(if on { loc.bg(p.accent).border_color(p.accent).text_color(p.on_accent) } else { loc.bg(soft(p.blue)).border_color(edge(p.blue)).text_color(p.blue_text) });
         }
         if !d.source.is_empty() {
@@ -1655,11 +1615,12 @@ impl AiReview {
             .gap(px(4.))
             .min_w_0()
             .pl(px(10.))
-            .pr(px(8.))
-            .py(px(6.))
+            .pr(px(10.))
+            .py(px(7.))
+            .rounded_r(R_MD)
             .border_l_2()
-            .border_color(if on { p.accent } else { p.border })
-            .bg(if on { soft(p.accent) } else { p.surface })
+            .border_color(if on { p.accent } else { p.border_strong })
+            .bg(if on { p.accent_soft } else { p.surface })
             .when(!d.at.is_empty() || !d.source.is_empty(), |s| s.child(top))
             .child(prose(&d.what, p.text, &p).text_color(p.text));
         if !d.reason.is_empty() {
@@ -1693,7 +1654,7 @@ impl AiReview {
         let can_all = any_to_analyze(&self.files, &ignore);
         let path = f.path.clone();
         // 文件名一行和本文件的操作
-        let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(FS_SM).text_color(p.muted).child(f.path.clone()));
+        let mut head = div().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).child(div().flex_1().min_w_0().truncate().text_size(FS_SM).text_color(p.muted).child(f.path.clone()));
         if matches!(state, FileState::Done(_) | FileState::Recheck | FileState::Partial(..)) {
             let p1 = path.clone();
             head = head.child(btn("ai-force-file").small().text(a.force_file).tip(a.force_file_tip).on_click(cx.listener(move |this, _, _, cx| this.analyze_file(p1.clone(), true, cx))));
@@ -1787,7 +1748,7 @@ impl AiReview {
                         .gap(px(8.))
                         .text_size(FS_SM)
                         .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(color, !f.fixed)).child(div().text_color(color).child(word)))
-                        .child(div().flex_1().min_w_0().font_family(PROSE).child(rich(&text, ink, &p))),
+                        .child(div().flex_1().min_w_0().child(rich(&text, ink, &p))),
                 );
             }
             out.push(box_.into_any_element());
@@ -1820,14 +1781,22 @@ impl AiReview {
         }
         let mut meta = vec![(a.overview_blocks)(f.blocks.len())];
         meta.extend(counts.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, n)| format!("{} {n}", a.levels_short[k])));
-        let head = box_head(&p, Icon::Doc, div().text_size(FS_SM).font_weight(FontWeight::BOLD).child(a.overview), Some(meta.join(" · ")), p.blue, p.blue_text);
-        let mut body = div().flex().flex_col().gap(px(8.)).px(px(12.)).py(px(10.));
+        let head = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(FS_SM)
+            .child(div().flex().items_center().gap(px(6.)).font_weight(FontWeight::BOLD).text_color(p.blue_text).child(icon(Icon::Doc, px(14.), p.blue_text)).child(a.overview))
+            .child(div().flex_none().text_color(p.muted).child(meta.join(" · ")));
+        let mut body = div().flex().flex_col().gap(px(8.)).px(px(14.)).py(px(12.)).child(head);
         body = match summary {
             Some(text) => body.child(prose(&text, p.blue_text, &p)),
             // 旧缓存没有全文概览：列各块标题代替
             None => body.children(f.blocks.iter().zip(analyses).enumerate().filter_map(|(i, (b, x))| {
                 let x = x.as_ref()?;
-                Some(div().flex().gap(px(8.)).child(div().flex_none().pt(px(3.)).font_family(MONO).text_size(FS_SM).text_color(p.muted).child((a.block)(i + 1, &b.range()))).child(prose(&x.title, p.text, &p).flex_1()))
+                Some(div().flex().gap(px(8.)).child(div().flex_none().pt(px(3.)).text_size(FS_SM).text_color(p.muted).child((a.block)(i + 1, &b.range()))).child(prose(&x.title, p.text, &p).flex_1()))
             })),
         };
         let mut chips = div().flex().flex_wrap().gap(px(6.));
@@ -1841,7 +1810,6 @@ impl AiReview {
             let (path, fp) = (f.path.clone(), b.fingerprint.clone());
             let chip = chip(("ai-jump", i))
                 .flex_none()
-                .font_family(MONO)
                 .text_color(p.text)
                 .cursor_pointer()
                 .child(mark)
@@ -1853,8 +1821,7 @@ impl AiReview {
         if status.is_some() || toggle.is_some() {
             body = body.child(div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(6.)).border_t_1().border_color(p.border).text_size(FS_SM).text_color(p.muted).children(status).child(div().flex_1()).children(toggle));
         }
-        let (outer, inner) = boxed(p.blue, px(3.), edge(p.blue), p.bg);
-        outer.mx(px(12.)).mb(px(10.)).child(inner.child(head).child(body)).into_any_element()
+        boxed(p.border, p.surface).child(body).into_any_element()
     }
 
     /// 「看上次评注」：历史里这个文件更早一次的块，不含这次分析记下的那条
@@ -1942,7 +1909,7 @@ impl AiReview {
                             .gap(px(8.))
                             .text_size(FS_SM)
                             .child(div().flex().flex_none().items_center().gap(px(4.)).child(dot(tone(&p, Some(item.level)).0, false).rounded(px(4.))).child(a.levels_short[item.level.index()]))
-                            .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(p.muted).child(item.path.clone())),
+                            .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(item.path.clone())),
                     )
                     .child(prose(&item.text, tone(&p, Some(item.level)).1, &p))
                     .into_any_element(),
@@ -1960,7 +1927,7 @@ impl AiReview {
         let (color, ink) = tone(&p, level);
         let mut out: Vec<AnyElement> = Vec::new();
         let files: HashSet<&str> = review.findings.iter().flat_map(|f| f.places.iter().map(|place| place.path.as_str())).collect();
-        let title = div().font_family(DISPLAY).text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&review.verdict, ink, &p));
+        let title = div().text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&review.verdict, ink, &p));
         let head = box_head(&p, if level.is_some() { Icon::Alert } else { Icon::Check }, title, (!files.is_empty()).then(|| (a.review_files)(files.len())), color, ink);
         let mut body = div().flex().flex_col().gap(px(8.)).px(px(12.)).py(px(10.));
         if !review.overview.is_empty() {
@@ -1969,12 +1936,11 @@ impl AiReview {
         if risks.iter().any(|n| *n > 0) {
             let mut stats = div().flex().flex_wrap().items_center().gap(px(12.)).pt(px(6.)).border_t_1().border_color(p.border).text_size(FS_SM).text_color(p.muted);
             for (k, n) in risks.iter().enumerate().filter(|(_, n)| **n > 0) {
-                stats = stats.child(div().flex().items_center().gap(px(4.)).child(div().flex_none().size(px(6.)).rounded_full().bg(tone(&p, Some(Risk::ALL[k])).0)).child(a.levels[k]).child(div().font_family(MONO).text_color(p.text).child(n.to_string())));
+                stats = stats.child(div().flex().items_center().gap(px(4.)).child(div().flex_none().size(px(6.)).rounded_full().bg(tone(&p, Some(Risk::ALL[k])).0)).child(a.levels[k]).child(div().text_color(p.text).child(n.to_string())));
             }
             body = body.child(stats);
         }
-        let (outer, inner) = boxed(color, px(4.), edge(color), p.bg);
-        out.push(outer.mx(px(12.)).mb(px(10.)).child(inner.child(head).child(body)).into_any_element());
+        out.push(boxed(edge(color), p.bg).child(head).child(body).into_any_element());
         // 维度筛选：全部，或只看一个维度
         let mut bar = div().flex().flex_wrap().gap(px(6.)).mx(px(12.)).mb(px(10.));
         let options = std::iter::once((None, a.all_dimensions, review.findings.len())).chain(Dimension::ALL.into_iter().map(|d| (Some(d), a.dimensions[d.index()], dims[d.index()])));
@@ -1982,7 +1948,7 @@ impl AiReview {
             let chip = chip(("ai-dim", i))
                 .cursor_pointer()
                 .child(label)
-                .child(div().font_family(MONO).child(n.to_string()))
+                .child(div().child(n.to_string()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dim = which;
                     cx.notify();
@@ -2033,8 +1999,8 @@ impl AiReview {
         let p = palette(cx).clone();
         let a = ai(cx);
         let (color, ink) = tone(&p, Some(f.level));
-        let head = div().flex().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).bg(soft(color)).border_b_1().border_color(p.border).rounded_tr(R_HEAD).child(level_tag(&p, Some(f.level), a.levels[f.level.index()]));
-        let mut body = div().flex().flex_col().gap(px(8.)).px(px(12.)).pt(px(8.)).pb(px(10.)).child(div().min_w_0().font_family(DISPLAY).text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&f.title, p.text, &p)));
+        let head = div().flex().items_center().gap(px(8.)).px(px(12.)).py(px(7.)).bg(soft(color)).border_b_1().border_color(p.border).rounded_t(R_HEAD).child(level_tag(&p, Some(f.level), a.levels[f.level.index()]));
+        let mut body = div().flex().flex_col().gap(px(8.)).px(px(12.)).pt(px(8.)).pb(px(10.)).child(div().min_w_0().text_size(FS_MD).font_weight(FontWeight::BOLD).line_height(relative(1.4)).child(rich(&f.title, p.text, &p)));
         if !f.impact.is_empty() {
             body = body.child(prose(&f.impact, ink, &p));
         }
@@ -2046,11 +2012,9 @@ impl AiReview {
                     .gap(px(6.))
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(R_SM)
-                    .border_1()
-                    .border_color(edge(p.green))
+                    .rounded(R_MD)
                     .bg(soft(p.green))
-                    .child(div().flex_none().font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).font_weight(FontWeight::BOLD).text_color(p.green_text).child(a.advice))
+                    .child(div().flex_none().text_size(FS_MD).line_height(relative(LH_BODY)).font_weight(FontWeight::BOLD).text_color(p.green_text).child(a.advice))
                     .child(prose(&f.advice, p.green_text, &p).flex_1()),
             );
         }
@@ -2066,7 +2030,6 @@ impl AiReview {
             let tip = SharedString::from(place.path.clone());
             let chip = chip(("ai-place", i * 1000 + j))
                 .max_w_full()
-                .font_family(MONO)
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx));
             chips = chips.child(match found {
                 Some(_) => {
@@ -2077,8 +2040,7 @@ impl AiReview {
             });
         }
         body = body.child(chips);
-        let (outer, inner) = boxed(color, px(3.), p.border, p.bg);
-        outer.mx(px(12.)).mb(px(8.)).child(inner.child(head).child(body)).into_any_element()
+        boxed(p.border, p.bg).child(head).child(body).into_any_element()
     }
 
     fn render_history(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2117,7 +2079,7 @@ impl AiReview {
                 })
                 .collect()
         };
-        let mut out: Vec<AnyElement> = vec![div().px(px(12.)).py(px(8.)).font_family(DISPLAY).text_size(FS_MD).font_weight(FontWeight::SEMIBOLD).child(a.history_title).into_any_element()];
+        let mut out: Vec<AnyElement> = vec![div().px(px(12.)).py(px(8.)).text_size(FS_MD).font_weight(FontWeight::BOLD).child(a.history_title).into_any_element()];
         if rows.is_empty() {
             out.push(div().px(px(12.)).text_size(FS_SM).text_color(p.muted).child(a.history_empty).into_any_element());
         }
@@ -2144,7 +2106,7 @@ impl AiReview {
                         this.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         cx.notify();
                     }))
-                    .child(div().flex().gap(px(8.)).child(div().flex_none().font_family(MONO).child(fmt_time(cx, at))).child(div().flex_none().text_color(p.muted).child(if whole { a.history_whole } else { a.history_file })).child(div().flex_1().min_w_0().truncate().font_family(MONO).child(what)))
+                    .child(div().flex().gap(px(8.)).child(div().flex_none().child(fmt_time(cx, at))).child(div().flex_none().text_color(p.muted).child(if whole { a.history_whole } else { a.history_file })).child(div().flex_1().min_w_0().truncate().child(what)))
                     .child(div().flex().flex_wrap().gap(px(8.)).text_color(p.muted).child(kind).child(files).child(reuse))
                     .child(risks)
                     .into_any_element(),
@@ -2167,11 +2129,11 @@ impl AiReview {
                 this.tab = Tab::History;
                 cx.notify();
             })))
-            .child(div().font_family(MONO).text_size(FS_SM).child(fmt_time(cx, e.at)))
+            .child(div().text_size(FS_SM).child(fmt_time(cx, e.at)))
             .child(div().text_size(FS_SM).text_color(p.muted).child(if e.whole { a.history_whole } else { a.history_file }))
             .into_any_element()];
         if !e.background.is_empty() {
-            out.push(div().px(px(12.)).pb(px(8.)).font_family(PROSE).text_size(FS_SM).text_color(p.muted).child((a.background_line)(&e.background)).into_any_element());
+            out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.muted).child((a.background_line)(&e.background)).into_any_element());
         }
         if let Some(review) = &e.review {
             out.extend(self.review_rows(review, cx));
@@ -2186,7 +2148,7 @@ impl AiReview {
                     .py(px(4.))
                     .text_size(FS_SM)
                     .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(tone(&p, Some(item.level)).0, false).rounded(px(4.))).child(a.levels_short[item.level.index()]))
-                    .child(div().flex_1().min_w_0().font_family(PROSE).child(rich(&format!("{} — {}", item.path, item.text), tone(&p, Some(item.level)).1, &p)))
+                    .child(div().flex_1().min_w_0().child(rich(&format!("{} — {}", item.path, item.text), tone(&p, Some(item.level)).1, &p)))
                     .into_any_element(),
             );
         }
@@ -2212,7 +2174,7 @@ impl AiReview {
         let p = palette(cx).clone();
         let a = ai(cx);
         let tab = self.tab;
-        let mut tabs = div().flex().flex_none().items_center().gap(px(2.)).px(px(8.)).py(px(6.)).border_b_1().border_color(p.border);
+        let mut tabs = pane_head(&p).gap(px(2.)).px(px(8.));
         // 页签上带条数：当前文件几块、全局深度审查几条发现
         let blocks = self.selected.as_ref().and_then(|s| self.file(s)).map_or(0, |f| f.blocks.len());
         let file_label = if blocks > 0 { (a.tab_file_count)(blocks) } else { a.tab_file.to_owned() };
@@ -2251,15 +2213,11 @@ impl AiReview {
         }
         self.scroll_card = false;
         content.extend(items);
-        let body = div().id("ai-panel-body").size_full().overflow_y_scroll().track_scroll(&self.panel_scroll).pb(px(16.)).children(content);
-        div()
-            .flex()
-            .flex_col()
+        // 滚动条画在外面一层；右边多留 4px，块的描边不被它盖住
+        let body = div().id("ai-panel-body").size_full().overflow_y_scroll().track_scroll(&self.panel_scroll).pt(px(10.)).pr(px(4.)).pb(px(16.)).children(content);
+        pane(&p)
             .flex_none()
             .w(px(width))
-            .min_w_0()
-            .min_h_0()
-            .bg(p.surface)
             .child(tabs)
             .child(div().relative().flex_1().min_h_0().min_w_0().child(body).vertical_scrollbar(&self.panel_scroll))
             .into_any_element()
@@ -2271,31 +2229,30 @@ impl Render for AiReview {
         let p = palette(cx).clone();
         let l = layout(cx);
         let zen = diff_view::zen(cx).is_some();
-        // 三栏按可用宽度收：文件树最多三成、AI 栏最多四成五，diff 至少留 240；禅模式下 AI 栏有阅读宽度上限
-        let total = f32::from(window.viewport_size().width) - if zen { 0. } else { l.sidebar.min(f32::from(window.viewport_size().width) * 0.36) + 1. };
-        let files_w = if self.show_files { l.ai_files.min(total * 0.3) } else { 0. };
-        let mut panel_w = if self.show_panel { l.ai_panel.min(total * 0.45) } else { 0. };
+        // 三栏按可用宽度收：文件树最多三成；AI 栏最多四成五、给 diff 至少留 240，禅模式下另有阅读宽度上限。
+        // 显示用的上限同时交给分隔条，拖动不会出现死区
+        let total = if zen { f32::from(window.viewport_size().width) } else { layout::area(cx).w };
+        let files_max = 560f32.min(total * 0.3).max(160.);
+        let files_w = if self.show_files { l.ai_files.min(files_max).max(160.) } else { 0. };
+        let mut panel_max = 720f32.min(total * 0.45).min(total - files_w - 240.);
         if zen {
-            panel_w = panel_w.min(ZEN_PANEL_MAX);
+            panel_max = panel_max.min(ZEN_PANEL_MAX);
         }
-        let room = total - files_w - panel_w;
-        if room < 240. && self.show_panel {
-            panel_w = (panel_w - (240. - room)).max(260.);
-        }
+        let panel_max = panel_max.max(260.);
         let mut row = div().flex().flex_1().min_w_0().min_h_0();
         if self.show_files {
-            row = row.child(self.render_files(files_w, cx)).child(layout::splitter("split-ai-files", Key::AiFiles, true, 160., 560., false, cx));
+            row = row.child(self.render_files(files_w, cx)).child(layout::splitter("split-ai-files", Key::AiFiles, true, 160., files_max, false, cx));
         }
         let middle = if self.diff_error.is_empty() {
             self.diff.clone().into_any_element()
         } else {
-            div().p(px(16.)).font_family(PROSE).text_color(p.muted).child(self.diff_error.clone()).into_any_element()
+            div().p(px(16.)).text_color(p.muted).child(self.diff_error.clone()).into_any_element()
         };
-        row = row.child(div().flex().flex_1().min_w(px(200.)).min_h_0().child(middle));
+        row = row.child(pane(&p).flex_1().min_w(px(200.)).child(middle));
         if self.show_panel {
-            row = row.child(layout::splitter("split-ai-panel", Key::AiPanel, true, 260., 720., true, cx)).child(self.render_panel(panel_w, window, cx));
+            row = row.child(layout::splitter("split-ai-panel", Key::AiPanel, true, 260., panel_max, true, cx)).child(self.render_panel(l.ai_panel.min(panel_max).max(260.), window, cx));
         }
-        div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(p.bg).child(self.render_bar(cx)).child(row)
+        div().flex().flex_col().flex_1().min_w_0().min_h_0().child(self.render_bar(cx)).child(row)
     }
 }
 

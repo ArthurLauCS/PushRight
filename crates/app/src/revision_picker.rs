@@ -9,6 +9,7 @@ use crate::ui::btn;
 use gpui::prelude::*;
 use gpui::{anchored, canvas, deferred, div, px, Context, Entity, EventEmitter, KeyDownEvent, SharedString, Subscription, WeakEntity, Window};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::ScrollableElement;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -159,12 +160,12 @@ impl Render for RevisionPicker {
             let groups = revision_options(&repo.read(cx).refs, &self.query);
             let names = [("current", t.tools.current_branches), ("common", t.tools.common_branches), ("branches", t.branches), ("remotes", t.remotes), ("tags", t.tags), ("other", t.tools.other_refs)];
             let heading = |text: &str| div().p(px(8.)).text_size(FS_SM).text_color(p.muted).child(text.to_owned());
-            let mut list = div()
+            let list = div()
                 .id("picker-list")
                 .w(px(self.width.get()))
                 .max_h(px(320.))
-                .overflow_y_scroll()
-                .p(px(4.))
+                .flex()
+                .flex_col()
                 .bg(p.bg)
                 .border_1()
                 .border_color(p.border)
@@ -174,17 +175,19 @@ impl Render for RevisionPicker {
                     this.open = false;
                     cx.notify();
                 }));
+            // 选项在框里滚动：右边多留的空隙给滚动条
+            let mut rows = div().p(px(4.)).pr(px(10.)).overflow_y_scrollbar().id("picker-rows");
             if groups.is_empty() {
-                list = list.child(heading(t.tools.no_matching_refs));
+                rows = rows.child(heading(t.tools.no_matching_refs));
             }
             let mut index = 0;
             for (key, items) in groups {
-                list = list.child(heading(names.iter().find(|(k, _)| *k == key).map_or(key, |(_, n)| n)));
+                rows = rows.child(heading(names.iter().find(|(k, _)| *k == key).map_or(key, |(_, n)| n)));
                 for o in items {
                     let active = self.active == Some(index);
                     index += 1;
                     let name = o.name.clone();
-                    list = list.child(
+                    rows = rows.child(
                         div()
                             .id(SharedString::from(format!("pick-{}", o.name)))
                             .px(px(12.))
@@ -205,7 +208,7 @@ impl Render for RevisionPicker {
                     );
                 }
             }
-            el = el.child(deferred(anchored().child(div().mt(px(4.)).child(list))).with_priority(1));
+            el = el.child(deferred(anchored().child(div().mt(px(4.)).child(list.child(rows)))).with_priority(1));
         }
         el
     }

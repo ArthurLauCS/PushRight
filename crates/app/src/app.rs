@@ -11,15 +11,17 @@ use crate::repo_view::AutoSync;
 use crate::i18n::{self, t, I18n, Locale};
 use crate::icons::{icon, Icon};
 use crate::repo_view::RepoView;
-use crate::theme::{self, palette, Palette, DISPLAY, FS_SM, FS_XL, MONO, PROSE, R_MD, R_SM};
+use crate::theme::{self, palette, Palette, CONTROL_SM, FS_LG, FS_SM, FS_XL, R_LG, R_MD, R_SM, STRIP_H};
 use crate::time::{self, Zone};
 use crate::ui::{btn, Opt};
 use crate::store;
 use gpui::prelude::*;
-use gpui::{actions, div, px, App, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent, PathPromptOptions, SharedString, Subscription, Window};
-use gpui_component::select::{Select, SelectEvent, SelectState};
+use gpui::{actions, div, px, AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent, PathPromptOptions, SharedString, Subscription, Window};
+use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::{IndexPath, Sizable};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 actions!(pushright, [NextTab, PrevTab, CloseTab, NewTab]);
@@ -33,12 +35,12 @@ struct Tab {
 /// 页签的自定义名字，按仓库路径记
 const TAB_NAMES: &str = "tabNames";
 
-/// 页签高度
-const TAB_H: f32 = 32.;
-/// 选中页签底边强调线的粗细。每个页签底部都留出这么高，文字在线上方的区域居中，切换页签时不跳动
-const TAB_LINE: f32 = 2.;
-/// 页签行右端「新建页签」按钮的边长。左端留出同样宽的空位，只有一个页签时标题落在整行正中，和工具栏的当前分支对齐
-const NEW_TAB: f32 = 28.;
+const TAB_H: f32 = 30.;
+/// 选中页签底边强调线的粗细
+const TAB_LINE: f32 = 2.5;
+/// 页签按内容宽，最窄到这里；页签多到排不下时再一起缩窄
+const TAB_MIN: f32 = 120.;
+const TAB_MAX: f32 = 280.;
 
 /// 路径的最后一级文件夹名
 pub fn folder(path: &str) -> String {
@@ -54,7 +56,7 @@ struct DraggedTab {
 impl Render for DraggedTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        div().px(px(16.)).py(px(4.)).rounded(R_MD).bg(p.raised).border_1().border_color(p.border).text_color(p.text).font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).shadow(theme::overlay_shadow(p)).child(self.name.clone())
+        div().px(px(16.)).py(px(4.)).rounded(R_MD).bg(p.raised).border_1().border_color(p.border).text_color(p.text).font_weight(FontWeight::BOLD).shadow(theme::overlay_shadow(p)).child(self.name.clone())
     }
 }
 
@@ -67,8 +69,12 @@ pub struct PushRight {
     next_id: u32,
     error: String,
     creating: bool,
-    zones: Entity<SelectState<Vec<Opt>>>,
+    zones: Entity<SelectState<SearchableVec<Opt>>>,
     languages: Entity<SelectState<Vec<Opt>>>,
+    /// 顶栏右端的设置弹层开着
+    settings_open: bool,
+    /// 页签栏上一帧的宽度，页签多到按 TAB_MIN 排不下时用它算一起缩到多窄
+    strip_w: Rc<Cell<f32>>,
     dialog: Entity<Dialog>,
     menu: Entity<Menu>,
     help: Entity<Help>,
@@ -94,13 +100,14 @@ impl PushRight {
         zone_opts.extend(time::zone_names().into_iter().map(|z| Opt::new(z.clone(), z.replace('_', " "))));
         let current = cx.global::<Zone>().name.clone();
         let selected = zone_opts.iter().position(|o| o.value.as_ref() == current).unwrap_or(0);
-        let zones = cx.new(|cx| SelectState::new(zone_opts, Some(IndexPath::new(selected)), window, cx).searchable(true));
+        // 普通 Vec 的下拉框搜索不过滤，可搜索的列表要用 SearchableVec
+        let zones = cx.new(|cx| SelectState::new(SearchableVec::new(zone_opts), Some(IndexPath::new(selected)), window, cx).searchable(true));
         let lang_opts = vec![Opt::new("en", "English"), Opt::new("zh-CN", "中文/Chinese")];
         let selected = if cx.global::<I18n>().locale == Locale::Zh { 1 } else { 0 };
         let languages = cx.new(|cx| SelectState::new(lang_opts, Some(IndexPath::new(selected)), window, cx));
         let subscriptions = vec![
             follow,
-            cx.subscribe(&zones, |_, _, e: &SelectEvent<Vec<Opt>>, cx| {
+            cx.subscribe(&zones, |_, _, e: &SelectEvent<SearchableVec<Opt>>, cx| {
                 let SelectEvent::Confirm(Some(name)) = e else { return };
                 let zone = Zone::new(name);
                 store::set(cx, "timeZone", &zone.name);
@@ -132,10 +139,16 @@ impl PushRight {
         });
         let mut subscriptions = subscriptions;
         subscriptions.push(activation);
-        // 禅模式按 Esc 退出。用按键观察器：弹窗、菜单关掉后焦点落空，根节点收不到按键，观察器仍收得到；
-        // 弹窗、菜单自己处理的 Esc 会阻止冒泡，不会传到这里
-        subscriptions.push(cx.observe_keystrokes(|_, e, window, cx| {
-            if e.keystroke.key == "escape" && e.action.is_none() && diff_view::zen(cx).is_some() {
+        // Esc 先收起设置弹层，再退出禅模式。用按键观察器：弹窗、菜单关掉后焦点落空，根节点收不到按键，观察器仍收得到；
+        // 弹窗、菜单、下拉框自己处理的 Esc 会阻止冒泡，不会传到这里
+        subscriptions.push(cx.observe_keystrokes(|this, e, window, cx| {
+            if e.keystroke.key != "escape" || e.action.is_some() {
+                return;
+            }
+            if this.settings_open {
+                this.settings_open = false;
+                cx.notify();
+            } else if diff_view::zen(cx).is_some() {
                 diff_view::set_zen(None, window, cx);
             }
         }));
@@ -152,6 +165,8 @@ impl PushRight {
             creating: false,
             zones,
             languages,
+            settings_open: false,
+            strip_w: Rc::new(Cell::new(f32::MAX)),
             _subscriptions: subscriptions,
         };
         // 恢复上次的页签，再打开命令行传入的仓库
@@ -411,23 +426,19 @@ impl PushRight {
         cx.notify();
     }
 
-    /// 仓库页签单独一行，按页签数平分整行宽度；选中的页签浮起一层，底边一条强调色线。
-    /// 名字是自定义名或文件夹名，后面跟当前分支，多个工作树同名时也分得清
-    fn render_tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 第一层左边：仓库页签按内容宽（最窄 TAB_MIN、最宽 TAB_MAX），选中的和下面的仓库工具栏连成一块，底边一条强调色短线。
+    /// 名字是自定义名或文件夹名，后面跟当前分支，多个工作树同名时也分得清。右边是深浅色切换和设置弹层的开关
+    fn render_strip(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let t = t(cx);
+        let dark = p.dark;
         let names = store::get::<HashMap<String, String>>(cx, TAB_NAMES).unwrap_or_default();
-        let mut nav = div()
-            .flex()
-            .flex_none()
-            .items_end()
-            .gap(px(2.))
-            .h(px(40.))
-            .px(px(8.))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.border)
-            .child(div().flex_none().w(px(NEW_TAB)));
+        // 页签和「+」一起排进这一栏；排不下时页签一起缩窄，「+」始终留在窗口里
+        let width = self.strip_w.clone();
+        let measure = gpui::canvas(move |b, _, _| width.set(f32::from(b.size.width)), |_, _, _, _| {}).absolute().size_full();
+        let room = (self.strip_w.get() - f32::from(CONTROL_SM)) / self.tabs.len().max(1) as f32 - 2.;
+        let tab_min = TAB_MIN.min(room).max(0.);
+        let mut list = div().relative().flex().flex_1().min_w_0().h_full().items_end().gap(px(2.)).overflow_hidden().child(measure);
         for tab in &self.tabs {
             let id = tab.id;
             let active = self.active == Some(id);
@@ -436,24 +447,25 @@ impl PushRight {
             let fg = if active { p.text } else { p.muted };
             let group: SharedString = format!("tab-{id}").into();
             let dragged = DraggedTab { id, name: name.clone().into() };
-            nav = nav.child(
+            list = list.child(
                 div()
                     .id(("tab", id))
                     .group(group.clone())
                     .relative()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .gap(px(6.))
+                    .gap(px(8.))
+                    .min_w(px(tab_min))
+                    .max_w(px(TAB_MAX))
                     .h(px(TAB_H))
-                    // 左右留出一样宽的位置，关闭按钮浮在右边，仓库名和分支名在标签正中
-                    .px(px(32.))
-                    .pb(px(TAB_LINE))
-                    .rounded_t(R_MD)
+                    .pl(px(14.))
+                    .pr(px(6.))
+                    .rounded_t(R_LG)
+                    .border_1()
+                    .border_b_0()
+                    .border_color(if active { p.border } else { theme::alpha(p.border, 0.) })
                     .text_color(fg)
-                    .when(active, |s| s.bg(p.bg).font_weight(FontWeight::BOLD).child(div().absolute().left_0().right_0().bottom_0().h(px(TAB_LINE)).bg(p.accent)))
+                    .when(active, |s| s.bg(p.bg).font_weight(FontWeight::BOLD).child(div().absolute().left(px(14.)).right(px(14.)).bottom_0().h(px(TAB_LINE)).rounded(px(2.)).bg(p.accent)))
                     .when(!active, |s| s.hover(|s| s.bg(p.hover).text_color(p.text)))
                     .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(p.selection))
                     .on_drag(dragged, |d, _, _, cx| cx.new(|_| DraggedTab { id: d.id, name: d.name.clone() }))
@@ -473,25 +485,24 @@ impl PushRight {
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| this.tab_menu(e, id, window, cx)))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .items_baseline()
                             .gap(px(8.))
                             .overflow_hidden()
-                            .child(div().min_w_0().truncate().font_family(DISPLAY).child(name))
+                            .child(div().min_w_0().truncate().child(name))
                             // 窄的时候先缩分支名
-                            .when_some(branch, |s, b| s.child(div().min_w_0().flex_shrink(4.).truncate().font_family(theme::UI).text_size(FS_SM).opacity(0.8).child(b))),
+                            .when_some(branch, |s, b| s.child(div().min_w_0().flex_shrink(4.).truncate().text_size(FS_SM).font_weight(FontWeight::NORMAL).text_color(p.muted).child(b))),
                     )
                     .child(
                         div()
                             .id(("close", id))
-                            .absolute()
-                            .right(px(6.))
                             .flex()
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(px(20.))
+                            .size(px(18.))
                             .rounded(R_SM)
                             .when(!active, |s| s.invisible().group_hover(group, |s| s.visible()))
                             .hover(|s| s.bg(theme::alpha(fg, 0.2)))
@@ -505,43 +516,79 @@ impl PushRight {
                     ),
             );
         }
-        // 新建按钮放在和页签同高同位的格子里，上下居中
-        nav.child(
-            div().flex_none().flex().items_center().h(px(TAB_H)).child(
-                btn("new-tab").quiet().icon(Icon::Plus).h(px(NEW_TAB)).on(self.active.is_none()).tip(t.new_tab).on_click(cx.listener(|this, _, _, cx| {
-                    this.active = None;
-                    cx.notify();
-                })),
-            ),
-        )
+        list = list.child(div().flex_none().flex().items_center().h(px(TAB_H)).child(btn("new-tab").small().quiet().icon(Icon::Plus).on(self.active.is_none()).tip(t.new_tab).on_click(cx.listener(|this, _, _, cx| {
+            this.active = None;
+            cx.notify();
+        }))));
+        let settings_open = self.settings_open;
+        let tools = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .h(px(TAB_H))
+            .child(btn("theme").small().quiet().icon(if dark { Icon::Sun } else { Icon::Moon }).tip(if dark { t.theme_to_light } else { t.theme_to_dark }).on_click(cx.listener(move |_, _, window, cx| set_theme(!dark, window, cx))))
+            .child(btn("settings").small().quiet().icon(Icon::Gear).on(settings_open).tip(t.shell.settings).on_click(cx.listener(|this, _, _, cx| {
+                this.settings_open = !this.settings_open;
+                cx.notify();
+            })));
+        div().flex().flex_none().items_end().gap(px(8.)).h(STRIP_H).px(px(10.)).pt(STRIP_H - px(TAB_H)).bg(p.canvas).child(list).child(tools)
     }
 
-    /// 全局设置单独一行，靠右
+    /// 设置弹层：语言、时区、主题、差异配色、自动同步，挂在顶栏右端的开关下面；点外面、按 Esc 或再点开关收起
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let t = t(cx);
+        let s = &t.shell;
         let dark = p.dark;
-        div().flex().flex_none().justify_end().h(px(36.)).px(px(8.)).bg(p.bg).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .child(btn("diff-colors").quiet().icon(Icon::Contrast).tip(t.diff_colors.title).on_click(cx.listener(|this, _, window, cx| this.diff_colors(window, cx))))
-                .child(btn("auto-sync").quiet().icon(Icon::Sync).tip(t.auto_sync_settings).on_click(cx.listener(|this, _, window, cx| this.auto_sync_settings(window, cx))))
-                .child(div().id("time-zone").mx(px(8.)).w(px(190.)).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(t.time_zone_hint).build(window, cx)).child(Select::new(&self.zones).small().menu_width(px(260.))))
-                .child(div().mr(px(8.)).w(px(120.)).child(Select::new(&self.languages).small()))
-                .child(
-                    btn("theme")
-                        .quiet()
-                        .icon(if dark { Icon::Sun } else { Icon::Moon })
-                        .tip(if dark { t.theme_to_light } else { t.theme_to_dark })
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            store::set(cx, "theme", if dark { "light" } else { "dark" });
-                            apply_theme(window, cx);
-                            cx.refresh_windows();
-                        })),
-                ),
-        )
+        let row = |label: &'static str, control: AnyElement| div().flex().items_center().justify_between().gap(px(12.)).min_h(px(34.)).child(div().min_w_0().truncate().text_color(p.muted).child(label)).child(control);
+        let theme_btn = |id: &'static str, text: &'static str, to_dark: bool| btn(id).small().text(text).on(dark == to_dark).on_click(cx.listener(move |_, _, window, cx| set_theme(to_dark, window, cx)));
+        let panel = div()
+            .id("settings-panel")
+            .occlude()
+            .absolute()
+            .top(STRIP_H)
+            .right(px(10.))
+            .w(px(340.))
+            .flex()
+            .flex_col()
+            .p(px(12.))
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.border)
+            .rounded(R_LG)
+            .shadow(theme::overlay_shadow(&p))
+            .child(div().pb(px(6.)).text_size(FS_LG).font_weight(FontWeight::BOLD).child(s.settings))
+            .child(row(s.language, div().w(px(180.)).child(Select::new(&self.languages).small()).into_any_element()))
+            .child(row(
+                t.time_zone,
+                div().id("time-zone").w(px(180.)).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(t.time_zone_hint).build(window, cx)).child(Select::new(&self.zones).small().menu_width(px(260.))).into_any_element(),
+            ))
+            .child(row(s.theme, div().flex().gap(px(4.)).child(theme_btn("theme-light", s.light, false)).child(theme_btn("theme-dark", s.dark, true)).into_any_element()))
+            .child(row(
+                t.diff_colors.title,
+                btn("diff-colors").small().text(s.adjust).on_click(cx.listener(|this, _, window, cx| {
+                    this.settings_open = false;
+                    this.diff_colors(window, cx);
+                }))
+                .into_any_element(),
+            ))
+            .child(row(
+                t.auto_sync_settings,
+                btn("auto-sync").small().text(s.adjust).on_click(cx.listener(|this, _, window, cx| {
+                    this.settings_open = false;
+                    this.auto_sync_settings(window, cx);
+                }))
+                .into_any_element(),
+            ));
+        let backdrop = div().id("settings-backdrop").absolute().inset_0().occlude().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.settings_open = false;
+                cx.notify();
+            }),
+        );
+        div().absolute().inset_0().child(backdrop).child(panel)
     }
 
     fn render_welcome(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -556,9 +603,9 @@ impl PushRight {
             .flex_col()
             .items_start()
             .gap(px(8.))
-            .child(div().font_family(DISPLAY).text_size(FS_XL).font_weight(FontWeight::SEMIBOLD).child(t.app_name))
-            .child(div().text_color(p.muted).font_family(PROSE).child(t.welcome_lead))
-            .child(div().mb(px(8.)).text_color(p.muted).font_family(PROSE).child(t.open_repo_hint))
+            .child(div().text_size(FS_XL).font_weight(FontWeight::BOLD).child(t.app_name))
+            .child(div().text_color(p.muted).child(t.welcome_lead))
+            .child(div().mb(px(8.)).text_color(p.muted).child(t.open_repo_hint))
             .child(
                 div()
                     .flex()
@@ -581,7 +628,6 @@ impl PushRight {
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(R_MD)
-                        .font_family(MONO)
                         .text_size(FS_SM)
                         .truncate()
                         .cursor_pointer()
@@ -601,7 +647,7 @@ fn diff_preview(v: &Values, cx: &App) -> gpui::AnyElement {
     let pick = |key: &str, fallback| if v.bool("default") { fallback } else { crate::diff_colors::hex(&v.text(key)).unwrap_or(fallback) };
     let (added, deleted) = (pick("added", base.diff_added), pick("deleted", base.diff_deleted));
     let line = |color: gpui::Hsla, sign: &str, text: &str| {
-        div().flex().h(px(22.)).bg(theme::alpha(color, 0.22)).border_l_3().border_color(color).child(div().w(px(24.)).flex().justify_center().font_weight(FontWeight::SEMIBOLD).child(sign.to_owned())).child(text.to_owned())
+        div().flex().h(px(22.)).bg(theme::alpha(color, 0.22)).border_l_3().border_color(color).child(div().w(px(24.)).flex().justify_center().font_weight(FontWeight::BOLD).child(sign.to_owned())).child(text.to_owned())
     };
     div()
         .flex()
@@ -615,7 +661,6 @@ fn diff_preview(v: &Values, cx: &App) -> gpui::AnyElement {
                 .border_1()
                 .border_color(p.border)
                 .bg(p.bg)
-                .font_family(MONO)
                 .text_size(FS_SM)
                 .child(line(deleted, "-", "let color = \"red\";"))
                 .child(line(added, "+", "let color = \"blue\";")),
@@ -635,6 +680,13 @@ pub fn apply_theme(window: &mut Window, cx: &mut App) {
     theme::apply(dark, diff, Some(window), cx);
 }
 
+/// 手动选定深色或浅色，之后不再跟随系统
+fn set_theme(dark: bool, window: &mut Window, cx: &mut App) {
+    store::set(cx, "theme", if dark { "dark" } else { "light" });
+    apply_theme(window, cx);
+    cx.refresh_windows();
+}
+
 impl Render for PushRight {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
@@ -642,9 +694,10 @@ impl Render for PushRight {
         let body = div().flex_1().min_h_0().relative().flex().flex_col();
         // 禅模式只画那个 diff 视图，顶栏和页签都不要
         let zen = diff_view::zen(cx);
-        let chrome = zen.is_none().then(|| (self.render_settings(cx).into_any_element(), self.render_tabs(cx).into_any_element()));
+        let strip = zen.is_none().then(|| self.render_strip(cx).into_any_element());
+        let settings = (zen.is_none() && self.settings_open).then(|| self.render_settings(cx).into_any_element());
         let body = match (zen, self.active.and_then(|id| self.tabs.iter().find(|t| t.id == id))) {
-            (Some(view), _) => body.child(view),
+            (Some(view), _) => body.p(theme::GAP).child(view),
             (None, Some(tab)) => body.child(tab.view.clone()),
             (None, None) => body.child(self.render_welcome(cx)),
         };
@@ -669,13 +722,14 @@ impl Render for PushRight {
             .size_full()
             .flex()
             .flex_col()
-            .bg(p.bg)
+            .bg(p.canvas)
             .text_color(p.text)
-            .font_family(theme::UI)
-            .text_size(theme::FS_MD)
-            .line_height(gpui::relative(1.5))
-            .when_some(chrome, |s, (settings, tabs)| s.child(settings).child(tabs))
+            .font_family(theme::FONT)
+            .text_size(theme::FS_BASE)
+            .line_height(gpui::relative(theme::LH_LINE))
+            .children(strip)
             .child(body)
+            .children(settings)
             .child(self.help.clone())
             .child(self.dialog.clone())
             .child(self.menu.clone())

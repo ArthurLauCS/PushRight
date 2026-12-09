@@ -2,7 +2,7 @@
 //! 分隔条按下时登记一次拖动，最外层视图把鼠标移动交给它，松开时保存。
 
 use crate::store;
-use crate::theme::palette;
+use crate::theme::{palette, GAP};
 use gpui::prelude::*;
 use gpui::{div, px, App, ElementId, Global, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Window};
 use serde::{Deserialize, Serialize};
@@ -27,11 +27,13 @@ pub struct Layout {
     /// AI 审查页左侧文件树、右侧 AI 审查栏的宽度
     pub ai_files: f32,
     pub ai_panel: f32,
+    /// 并排 diff 左栏占的比例，拖中间的分隔条调整
+    pub split: f32,
 }
 
 impl Default for Layout {
     fn default() -> Layout {
-        Layout { sidebar: 264., detail: 320., changes: 400., files: 340., author: 150., date: 136., requests: 440., ai_files: 260., ai_panel: 400. }
+        Layout { sidebar: 264., detail: 320., changes: 400., files: 340., author: 150., date: 136., requests: 440., ai_files: 260., ai_panel: 400., split: 0.5 }
     }
 }
 
@@ -41,9 +43,34 @@ pub fn layout(cx: &App) -> Layout {
     *cx.global::<Layout>()
 }
 
+/// 并排 diff 左栏比例的取值：两栏都至少留五分之一，算不出数时对半
+pub fn split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() { ratio.clamp(0.2, 0.8) } else { 0.5 }
+}
+
 pub fn init(cx: &mut App) {
-    let saved = store::get::<Layout>(cx, "layout").unwrap_or_default();
+    let mut saved = store::get::<Layout>(cx, "layout").unwrap_or_default();
+    saved.split = split_ratio(saved.split);
     cx.set_global(saved);
+    cx.set_global(Area { w: 1440., h: 760. });
+}
+
+/// 当前仓库页中间工作区（左边分支栏或图标轨之外）的宽高，仓库页每帧渲染时更新。
+/// 各页按它算栏位的比例上限，同一个数既用来限制显示也交给分隔条，拖动不会出现死区
+#[derive(Clone, Copy)]
+pub struct Area {
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Global for Area {}
+
+pub fn area(cx: &App) -> Area {
+    *cx.global::<Area>()
+}
+
+pub fn set_area(area: Area, cx: &mut App) {
+    cx.set_global(area);
 }
 
 /// 正在拖的分隔条：起点和把位移换算成尺寸的方法
@@ -111,13 +138,16 @@ fn slot(l: &mut Layout, key: Key) -> &mut f32 {
     }
 }
 
-/// 改布局里一项的分隔条。`invert`：被调整的栏位在分隔条的右侧或下方，拖动方向与尺寸变化相反。双击或 Home 恢复默认
+/// 改布局里一项的分隔条。`invert`：被调整的栏位在分隔条的右侧或下方，拖动方向与尺寸变化相反。双击或 Home 恢复默认。
+/// `max` 要和渲染时给这一栏的上限一致（固定上限和按窗口比例的上限取小的）：拖动从实际显示的宽度起算、也停在显示得出的地方，
+/// 存下来的数不会越过界面，往回拖立刻跟手
 pub fn splitter(id: impl Into<ElementId>, key: Key, horizontal: bool, min: f32, max: f32, invert: bool, cx: &App) -> impl IntoElement {
+    let max = max.max(min);
     bar(
         id,
         horizontal,
         move |position, cx| {
-            let from = *slot(&mut layout(cx), key);
+            let from = slot(&mut layout(cx), key).clamp(min, max);
             start(position, horizontal, move |delta, cx| {
                 let v = (from + if invert { -delta } else { delta }).clamp(min, max).round();
                 *slot(cx.global_mut::<Layout>(), key) = v;
@@ -132,7 +162,7 @@ pub fn splitter(id: impl Into<ElementId>, key: Key, horizontal: bool, min: f32, 
         move |delta, cx| {
             let mut l = layout(cx);
             let v = slot(&mut l, key);
-            *v = (*v + if invert { -delta } else { delta }).clamp(min, max).round();
+            *v = (v.clamp(min, max) + if invert { -delta } else { delta }).clamp(min, max).round();
             cx.set_global(l);
             store::set(cx, "layout", l);
         },
@@ -140,7 +170,7 @@ pub fn splitter(id: impl Into<ElementId>, key: Key, horizontal: bool, min: f32, 
     )
 }
 
-/// 看得见的是 1px 的线，能抓住的是它两侧各 4px；悬停时线变成强调色。
+/// 面板之间那道 6px 的缝本身就是分隔条：平时看不见，悬停时中间亮一条 3px 的强调色圆角线，能抓住的范围往两侧各多 3px。
 /// 点过或用 Tab 聚焦后方向键每次挪 10px（按住 Shift 40px），交给 `on_key`；Home 同双击
 pub fn bar(
     id: impl Into<ElementId>,
@@ -152,20 +182,21 @@ pub fn bar(
 ) -> impl IntoElement {
     let on_reset = Rc::new(on_reset);
     let reset = on_reset.clone();
-    let p = palette(cx);
-    let accent = p.accent;
+    let accent = palette(cx).accent;
+    let gap = f32::from(GAP);
     let line = div()
         .absolute()
-        .when(horizontal, |s| s.top_0().bottom_0().left(px(3.)).w(px(3.)))
-        .when(!horizontal, |s| s.left_0().right_0().top(px(3.)).h(px(3.)))
-        .hover(move |s| s.bg(accent));
+        .rounded(px(2.))
+        .when(horizontal, |s| s.top_0().bottom_0().left(px(3. + (gap - 3.) / 2.)).w(px(3.)))
+        .when(!horizontal, |s| s.left_0().right_0().top(px(3. + (gap - 3.) / 2.)).h(px(3.)));
     let grab = div()
         .id(id)
+        .group("splitter")
         .absolute()
-        .when(horizontal, |s| s.top_0().bottom_0().left(px(-4.)).w(px(9.)).cursor_col_resize())
-        .when(!horizontal, |s| s.left_0().right_0().top(px(-4.)).h(px(9.)).cursor_row_resize())
+        .when(horizontal, |s| s.top_0().bottom_0().left(px(-3.)).w(px(gap + 6.)).cursor_col_resize())
+        .when(!horizontal, |s| s.left_0().right_0().top(px(-3.)).h(px(gap + 6.)).cursor_row_resize())
         .focusable()
-        .focus_visible(move |s| s.bg(crate::theme::alpha(accent, 0.5)))
+        .focus_visible(move |s| s.bg(crate::theme::alpha(accent, 0.35)))
         .on_key_down(move |e: &KeyDownEvent, window, cx| {
             let step = if e.keystroke.modifiers.shift { 40. } else { 10. };
             match (e.keystroke.key.as_str(), horizontal) {
@@ -185,12 +216,6 @@ pub fn bar(
                 on_down(e.position, cx);
             }
         })
-        .child(line);
-    div()
-        .relative()
-        .flex_none()
-        .bg(p.border)
-        .when(horizontal, |s| s.w(px(1.)))
-        .when(!horizontal, |s| s.h(px(1.)))
-        .child(grab)
+        .child(line.group_hover("splitter", move |s| s.bg(accent)));
+    div().relative().flex_none().when(horizontal, |s| s.w(GAP)).when(!horizontal, |s| s.h(GAP)).child(grab)
 }

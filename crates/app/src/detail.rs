@@ -1,23 +1,27 @@
-//! 提交详情（也用于贮藏详情、版本比较和 PR 改动的文件）：左边改动的文件，右边是提交说明，点了文件就换成它的 diff。
+//! 提交详情（也用于贮藏详情、版本比较和 PR 改动的文件）：顶部常驻提交信息条（版本比较没有），下面左边改动的文件、右边选中文件的 diff。
 //! PR 的 diff 里显示行评论，也能选行发评论。diff 工具栏能进禅模式，只留这个视图铺满窗口。
 
 use crate::author::author_color;
 use crate::diff_view::{self, DiffPrefs, DiffView, Mode, Pager};
-use crate::file_tree::{file_icon, file_list_bar, filter_input, folder_row, indent, tree_rows, TreeRow};
+use crate::file_tree::{file_list_bar, file_row, filter_input, folder_row, tree_rows, FileRow, TreeRow};
 use crate::git::{self, Session};
 use crate::i18n::{error_text, lookup, t};
 use crate::layout::{self, layout, Key};
 use crate::repo_view::RepoView;
 use crate::store;
-use crate::theme::{palette, DISPLAY, FS_LG, FS_MD, FS_SM, LH_BODY, MONO, PROSE};
+use crate::icons::{icon, Icon};
+use crate::theme::{palette, CONTROL_SM, FS_MD, FS_SM, LH_BODY, R_SM};
+use crate::ui::{btn, pane_head};
 use crate::time::fmt_time;
 use engine::detail::{Detail, FileChange};
 use engine::forge::{Anchor, Note};
 use gpui::prelude::*;
-use gpui::{div, px, relative, uniform_list, AnyView, App, Context, Entity, FontWeight, MouseButton, MouseDownEvent, SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window};
+use gpui::{div, px, relative, uniform_list, AnyView, App, ClipboardItem, Context, Entity, FontWeight, MouseButton, MouseDownEvent, SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::tooltip::Tooltip;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
@@ -48,8 +52,12 @@ pub struct DetailView {
     repo: WeakEntity<RepoView>,
     detail: Option<Detail>,
     source: Source,
-    /// 正在看 diff 的文件；None 时右侧显示提交信息
+    /// 正在看 diff 的文件
     file: Option<String>,
+    /// 提交信息条展开了正文；换提交时收起
+    body_open: bool,
+    /// 上一帧的宽度，算文件栏的上限
+    width: Rc<Cell<f32>>,
     diff: Entity<DiffView>,
     error: String,
     filter: Entity<InputState>,
@@ -90,6 +98,8 @@ impl DetailView {
             detail: None,
             source: Source::Commit,
             file: None,
+            body_open: false,
+            width: Rc::new(Cell::new(1000.)),
             diff,
             error: String::new(),
             filter,
@@ -116,6 +126,7 @@ impl DetailView {
         self.detail = detail;
         self.source = source;
         self.file = None;
+        self.body_open = false;
         self.error.clear();
         self.diff.update(cx, |d, cx| d.clear(cx));
         cx.notify();
@@ -146,7 +157,8 @@ impl DetailView {
         self.error.clear();
         let session = self.session.clone();
         let id = detail.id.clone();
-        let old_path = detail.files.iter().find(|f| f.path == file).and_then(|f| f.old_path.clone());
+        let change = detail.files.iter().find(|f| f.path == file);
+        let (old_path, status) = (change.and_then(|f| f.old_path.clone()), change.map(|f| f.status));
         let opts = diff_view::options(cx);
         let source = self.source.clone();
         let anchor = Anchor { path: file.clone(), old_path: old_path.clone().unwrap_or_else(|| file.clone()), ..Default::default() };
@@ -175,6 +187,7 @@ impl DetailView {
                     this.diff.update(cx, |v, cx| {
                         v.notes = notes;
                         v.on_comment = on_comment;
+                        v.status = status;
                         v.set(Some(d), &path, Mode::Readonly, Some(pager), None, None, cx)
                     });
                 }
@@ -198,67 +211,133 @@ impl DetailView {
     }
 
     fn file_row(&mut self, f: &FileChange, depth: Option<usize>, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette(cx).clone();
         let t = t(cx);
-        let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_owned();
-        let shown = |s: &str| if depth.is_some() { base(s) } else { s.to_owned() };
-        let selected = self.file.as_deref() == Some(&f.path);
-        let status_color = match f.status {
-            'A' => p.diff_added,
-            'D' => p.diff_deleted,
-            'R' | 'C' => p.accent,
-            _ => p.orange,
-        };
         let path = f.path.clone();
         let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
         let gone = f.status == 'D';
-        let tip: SharedString = match &f.old_path {
-            Some(old) => format!("{old} → {}", f.path).into(),
-            None => f.path.clone().into(),
+        // 勾「已审阅」不打开这个文件
+        let reviewed = div()
+            .id("reviewed")
+            .flex_none()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(Checkbox::new(SharedString::from(format!("reviewed-{path}"))).checked(self.reviewed.contains(&path)).tooltip(t.tools.reviewed).on_click(cx.listener(move |this, _, _, cx| this.review(&p1, cx))));
+        let row = FileRow {
+            id: format!("file-{path}").into(),
+            path: path.clone(),
+            old_path: f.old_path.clone(),
+            status: f.status,
+            depth,
+            selected: self.file.as_deref() == Some(&f.path),
+            lines: f.lines,
+            dim: false,
+            note: lookup(t.status, &f.status.to_string()).map(str::to_owned),
         };
-        let status = lookup(t.status, &f.status.to_string()).unwrap_or_default();
+        file_row(row, Some(reviewed.into_any_element()), None, None, cx)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let next = if this.file.as_deref() == Some(&p2) { None } else { Some(p2.clone()) };
+                this.open(next, cx);
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                // 文件菜单按单个提交取补丁，和比较的两端对不上
+                let Some(id) = this.detail.as_ref().filter(|_| !this.comparison).map(|d| d.id.clone()) else { return };
+                let (at, file) = (e.position, p3.clone());
+                let _ = this.repo.update(cx, |r, cx| r.commit_file_menu(at, id, file, gone, window, cx));
+            }))
+    }
+
+    /// 顶部常驻的提交信息条：标题，作者、时间、复制提交号，有正文时能展开（正文高了出滚动条）
+    fn render_strip(&self, detail: &Detail, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx).clone();
+        let t = t(cx);
+        let (subject, body) = detail.message.split_once('\n').map_or((detail.message.as_str(), ""), |(s, b)| (s, b.trim()));
+        // 作者的悬停提示：邮箱；提交者或提交时间和作者不同时也写上
+        let mut who = format!("{} <{}>", detail.author, detail.author_email);
+        if detail.committer != detail.author || detail.committer_time != detail.author_time {
+            who = format!("{who}\n{} {} · {}", t.committer, detail.committer, fmt_time(cx, detail.committer_time));
+        }
+        let id = detail.id.clone();
+        let hash = div()
+            .id("copy-hash")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .h(px(22.))
+            .px(px(6.))
+            .rounded(R_SM)
+            .border_1()
+            .border_color(p.border)
+            .bg(p.bg)
+            .text_color(p.text)
+            .cursor_pointer()
+            .hover(|s| s.border_color(p.accent).text_color(p.accent))
+            .tooltip(move |window, cx| Tooltip::new(t.copy_id).build(window, cx))
+            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.clone())))
+            .child(icon(Icon::Copy, px(12.), p.muted))
+            .child(detail.id[..8.min(detail.id.len())].to_owned());
+        let toggle = (!body.is_empty()).then(|| {
+            btn("toggle-body").small().quiet().text(if self.body_open { t.hide_body } else { t.show_body }).on_click(cx.listener(|this, _, _, cx| {
+                this.body_open = !this.body_open;
+                cx.notify();
+            }))
+        });
+        // 按小按钮的高度定高：有没有「展开正文」按钮，信息条都一样高，换提交时下面的文件栏不跳
+        let meta = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(CONTROL_SM)
+            .gap(px(10.))
+            .text_size(FS_SM)
+            .text_color(p.muted)
+            .child(div().id("strip-author").font_weight(FontWeight::BOLD).text_color(author_color(&detail.author, cx)).tooltip(move |window, cx| Tooltip::new(who.clone()).build(window, cx)).child(detail.author.clone()))
+            .child(fmt_time(cx, detail.author_time))
+            .child(hash)
+            .children(toggle);
+        let text = div()
+            .id("commit-body")
+            .h_auto()
+            .max_h(px(160.))
+            .overflow_y_scrollbar()
+            .pt(px(6.))
+            .pr(px(16.))
+            .border_t_1()
+            .border_color(p.border)
+            .text_color(p.muted)
+            .line_height(relative(LH_BODY))
+            .child(div().max_w(px(740.)).child(body.to_owned()));
         div()
             .flex()
-            .items_center()
-            .w_full()
-            .pl(depth.map_or(px(8.), |d| indent(d) - px(20.)))
-            .child(Checkbox::new(SharedString::from(format!("reviewed-{path}"))).checked(self.reviewed.contains(&path)).tooltip(t.tools.reviewed).on_click(cx.listener(move |this, _, _, cx| this.review(&p1, cx))))
-            .child(
-                div()
-                    .id(SharedString::from(format!("file-{path}")))
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(24.))
-                    .px(px(12.))
-                    .text_size(FS_SM)
-                    .when(selected, |s| s.bg(p.selection))
-                    .when(!selected, |s| s.hover(|s| s.bg(p.hover)))
-                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = if this.file.as_deref() == Some(&p2) { None } else { Some(p2.clone()) };
-                        this.open(next, cx);
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                        // 文件菜单按单个提交取补丁，和比较的两端对不上
-                        let Some(id) = this.detail.as_ref().filter(|_| !this.comparison).map(|d| d.id.clone()) else { return };
-                        let (at, file) = (e.position, p3.clone());
-                        let _ = this.repo.update(cx, |r, cx| r.commit_file_menu(at, id, file, gone, window, cx));
-                    }))
-                    .child(div().id("status").flex_none().w(px(16.)).flex().justify_center().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_color(status_color).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(status).build(window, cx)).child(f.status.to_string()))
-                    .child(file_icon(&f.path, px(14.), cx))
-                    .child(
-                        div()
-                            .flex()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(MONO)
-                            .when_some(f.old_path.clone(), |s, old| s.child(div().text_color(p.muted).child(format!("{} → ", shown(&old)))))
-                            .child(shown(&f.path)),
-                    ),
-            )
+            .flex_col()
+            .flex_none()
+            .gap(px(6.))
+            .px(px(14.))
+            .py(px(9.))
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.border)
+            .child(div().flex().items_center().gap(px(12.)).min_w_0().child(div().flex_1().min_w_0().truncate().text_size(FS_MD).font_weight(FontWeight::BOLD).child(subject.to_owned())).child(meta))
+            .when(self.body_open && !body.is_empty(), |s| s.child(text))
+    }
+
+    /// 文件栏标题右边的父提交：点了在提交图里跳过去；嵌在仓库工具里只显示
+    fn render_parents(&self, detail: &Detail, cx: &App) -> impl IntoElement {
+        let p = palette(cx).clone();
+        let embedded = self.embedded;
+        div().flex().flex_none().gap(px(8.)).text_size(FS_SM).text_color(p.muted).child(t(cx).parents).children(detail.parents.iter().map(|parent| {
+            let id = parent.clone();
+            let repo = self.repo.clone();
+            div()
+                .id(SharedString::from(format!("parent-{parent}")))
+                .text_color(if embedded { p.muted } else { p.accent })
+                .when(!embedded, |s| s.cursor_pointer().hover(|s| s.underline()))
+                .child(parent[..8.min(parent.len())].to_owned())
+                .on_click(move |_, _, cx| {
+                    if !embedded {
+                        let _ = repo.update(cx, |r, cx| r.jump(&id, cx));
+                    }
+                })
+        }))
     }
 }
 
@@ -268,7 +347,7 @@ impl Render for DetailView {
         let p = palette(cx).clone();
         let t = t(cx);
         let Some(detail) = self.detail.clone() else {
-            return div().flex_1().p(px(16.)).bg(p.surface).text_color(p.muted).font_family(PROSE).text_size(FS_MD).child(t.no_selection).into_any_element();
+            return div().flex_1().p(px(16.)).text_color(p.muted).text_size(FS_MD).child(t.no_selection).into_any_element();
         };
         let l = layout(cx);
         let query = self.filter.read(cx).value().trim().to_lowercase();
@@ -301,7 +380,7 @@ impl Render for DetailView {
                             Some(f) => this.file_row(f, tree.then_some(row.depth), cx).into_any_element(),
                             None => {
                                 let key = row.key.clone();
-                                folder_row(format!("folder-{}", row.key).into(), &row.key, &row.name, row.items.len(), row.open, row.depth, true, cx)
+                                folder_row(format!("folder-{}", row.key).into(), &row.name, row.items.len(), row.open, row.depth, None, cx)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !this.closed.remove(&key) {
                                             this.closed.insert(key.clone());
@@ -317,86 +396,47 @@ impl Render for DetailView {
         )
         .track_scroll(&self.scroll)
         .size_full();
+        // 文件栏的上限按这个视图上一帧的宽度算，同一个数交给分隔条，拖动不会出现死区
+        let max = 640f32.min(self.width.get() * 0.45).max(200.);
+        let parents = (!self.comparison && !detail.parents.is_empty()).then(|| self.render_parents(&detail, cx));
         let list = div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(l.files))
-            .max_w(relative(0.45))
-            .py(px(12.))
-            .child(div().mx(px(12.)).mb(px(8.)).text_size(FS_SM).text_color(p.muted).child((t.files)(detail.files.len())))
-            .child(file_list_bar(&self.filter, fold, cx))
+            .w(px(l.files.min(max).max(200.)))
+            .bg(p.bg)
+            .border_r_1()
+            .border_color(p.border)
+            .child(pane_head(&p).child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child((t.files)(detail.files.len()))).children(parents))
+            .child(div().pt(px(4.)).child(file_list_bar(&self.filter, fold, cx)))
             .child(div().relative().flex_1().min_h_0().child(rows).vertical_scrollbar(&self.scroll));
-
-        let right = if self.file.is_some() {
-            if self.error.is_empty() {
-                self.diff.clone().into_any_element()
-            } else {
-                div().m_auto().text_color(p.muted).font_family(PROSE).text_size(FS_LG).child(self.error.clone()).into_any_element()
-            }
+        let right = if self.error.is_empty() {
+            self.diff.clone().into_any_element()
         } else {
-            // 提交说明是这块的主角：标题字族、最大行宽 72 个字符
-            let (subject, body) = detail.message.split_once('\n').map_or((detail.message.as_str(), ""), |(s, b)| (s, b.trim()));
-            let mut info = div()
-                .id("detail-info")
-                .flex_1()
-                .min_w_0()
-                .overflow_y_scroll()
-                .px(px(24.))
-                .py(px(16.))
-                .child(div().max_w(gpui::rems(40.)).mb(px(12.)).font_family(DISPLAY).text_size(FS_LG).font_weight(FontWeight::SEMIBOLD).child(subject.to_owned()));
-            if !body.is_empty() {
-                info = info.child(div().max_w(px(72. * 8.)).mb(px(16.)).font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(body.to_owned()));
-            }
-            if !self.comparison {
-                let row = |k: &str, v: gpui::AnyElement| div().flex().gap(px(16.)).child(div().w(px(72.)).flex_none().text_color(p.muted).child(k.to_owned())).child(div().flex_1().min_w_0().child(v));
-                let mut dl = div().flex().flex_col().gap(px(4.)).pt(px(12.)).border_t_1().border_color(p.border).text_size(FS_SM);
-                dl = dl.child(row(t.col_commit, div().font_family(MONO).child(detail.id.clone()).into_any_element()));
-                dl = dl.child(row(
-                    t.author,
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(4.))
-                        .child(div().font_weight(FontWeight::BOLD).text_color(author_color(&detail.author, cx)).child(detail.author.clone()))
-                        .child(div().min_w_0().truncate().text_color(p.muted).child(format!("<{}> · {}", detail.author_email, fmt_time(cx, detail.author_time))))
-                        .into_any_element(),
-                ));
-                if detail.committer != detail.author || detail.committer_time != detail.author_time {
-                    dl = dl.child(row(t.committer, div().flex().gap(px(4.)).child(detail.committer.clone()).child(div().text_color(p.muted).child(format!("· {}", fmt_time(cx, detail.committer_time)))).into_any_element()));
-                }
-                if !detail.parents.is_empty() {
-                    let parents = div().flex().gap(px(8.)).children(detail.parents.iter().map(|parent| {
-                        let id = parent.clone();
-                        let repo = self.repo.clone();
-                        let embedded = self.embedded;
-                        div()
-                            .id(SharedString::from(format!("parent-{parent}")))
-                            .font_family(MONO)
-                            .text_color(if embedded { p.muted } else { p.accent })
-                            .when(!embedded, |s| s.cursor_pointer().hover(|s| s.underline()))
-                            .child(parent[..8.min(parent.len())].to_owned())
-                            .on_click(move |_, _, cx| {
-                                if !embedded {
-                                    let _ = repo.update(cx, |r, cx| r.jump(&id, cx));
-                                }
-                            })
-                    }));
-                    dl = dl.child(row(t.parents, parents.into_any_element()));
-                }
-                info = info.child(dl);
-            }
-            info.into_any_element()
+            div().p(px(16.)).text_color(p.muted).text_size(FS_MD).child(self.error.clone()).into_any_element()
         };
-        div()
+        let width = self.width.clone();
+        let measure = gpui::canvas(move |b, _, _| width.set(f32::from(b.size.width)), |_, _, _, _| {}).absolute().size_full();
+        // 文件栏和 diff 之间的缝露出浅一级的底色，两边各一条细线
+        let body = div()
+            .relative()
             .flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .bg(p.surface)
+            .child(measure)
             .child(list)
-            .child(layout::splitter("split-files", Key::Files, true, 200., 640., false, cx))
-            .child(right)
+            .child(layout::splitter("split-files", Key::Files, true, 200., max, false, cx))
+            .child(div().flex().flex_1().min_w_0().min_h_0().bg(p.bg).border_l_1().border_color(p.border).child(right));
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(!self.comparison, |s| s.child(self.render_strip(&detail, cx)))
+            .child(body)
             .into_any_element()
     }
 }

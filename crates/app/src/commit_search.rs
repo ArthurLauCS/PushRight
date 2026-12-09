@@ -6,13 +6,14 @@ use crate::git::{self, Session};
 use crate::i18n::{error_text, lookup, t};
 use crate::icons::{icon, Icon};
 use crate::repo_view::RepoView;
-use crate::theme::{palette, CONTROL_SM, FS_SM, MONO, PROSE};
+use crate::theme::{palette, CONTROL_SM, FS_SM};
 use crate::time::fmt_time;
 use crate::ui::{btn, Opt};
 use engine::history::{Commit as HistoryCommit, SearchKind};
 use gpui::prelude::*;
 use gpui::{div, px, relative, Context, Entity, SharedString, Subscription, WeakEntity, Window};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{Select, SelectState};
 use gpui_component::{IndexPath, Sizable};
 use std::sync::Arc;
@@ -153,7 +154,7 @@ impl Render for CommitSearch {
                 format!("{}{}", (t.search.results)(results.len()), if self.more { "+" } else { "" })
             };
             let head = if self.history.is_empty() { head } else { format!("{} · {head}", (t.search.file_history)(&self.history)) };
-            let mut list = div().id("search-results").min_h_0().overflow_y_scroll().border_t_1().border_color(p.border).bg(p.surface).child(note(head));
+            let mut list = div().id("search-results").h_auto().min_h_0().overflow_y_scrollbar().border_t_1().border_color(p.border).bg(p.surface).child(note(head));
             for c in results {
                 let id = c.id.clone();
                 list = list.child(
@@ -163,7 +164,8 @@ impl Render for CommitSearch {
                         .items_center()
                         .gap(px(12.))
                         .h(px(24.))
-                        .px(px(12.))
+                        .pl(px(12.))
+                        .pr(px(16.))
                         .hover(|s| s.bg(p.hover))
                         .tooltip({
                             let tip: SharedString = c.subject.clone().into();
@@ -173,8 +175,8 @@ impl Render for CommitSearch {
                             let id = id.clone();
                             let _ = this.repo.update(cx, |r, cx| r.reveal(id, cx));
                         }))
-                        .child(div().flex_none().font_family(MONO).text_color(p.muted).child(c.id[..8.min(c.id.len())].to_owned()))
-                        .child(div().flex_1().min_w_0().truncate().font_family(PROSE).child(c.subject.clone()))
+                        .child(div().flex_none().text_color(p.muted).child(c.id[..8.min(c.id.len())].to_owned()))
+                        .child(div().flex_1().min_w_0().truncate().child(c.subject.clone()))
                         .child(div().flex_none().whitespace_nowrap().text_color(author_color(&c.author, cx)).child(c.author.clone()))
                         .child(div().flex_none().whitespace_nowrap().text_color(p.muted).child(fmt_time(cx, c.time))),
                 );

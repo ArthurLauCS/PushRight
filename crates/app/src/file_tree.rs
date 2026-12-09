@@ -1,13 +1,14 @@
 //! 变更文件按目录层级显示：文件夹在前，只有一个子目录的目录并成一行，折起来的文件夹不展开。
-//! 还有文件列表上方的一排工具（筛选、全部展开 / 折叠、按文件夹显示）和按类型区分的文件图标。
+//! 还有全应用共用的文件行和文件夹行、文件列表上方的一排工具（筛选、全部展开 / 折叠、按文件夹显示）和按类型区分的文件图标。
 
 use crate::diff_view::{prefs, set_pref};
 use crate::i18n::t;
 use crate::icons::{icon, Icon};
-use crate::theme::{palette, CONTROL_SM, FS_SM, MONO};
-use crate::ui::btn;
+use crate::theme::{palette, Palette, CONTROL_SM, FS_SM, R_MD};
+use crate::ui::{btn, change_counts, rail, status_color};
 use gpui::prelude::*;
-use gpui::{div, px, App, Entity, Pixels};
+use gpui::{div, px, AnyElement, App, Div, Entity, FontWeight, Pixels, SharedString, Stateful};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::input::{Input, InputState};
 use gpui_component::Sizable;
 use std::collections::{BTreeMap, HashSet};
@@ -73,10 +74,6 @@ pub fn tree_rows<T: Clone>(items: &[T], path: impl Fn(&T) -> &str, closed: &Hash
     rows
 }
 
-/// 树里文件行的左缩进，和同层文件夹的名字对齐
-pub fn indent(depth: usize) -> Pixels {
-    px(28. + depth as f32 * 16.)
-}
 
 /// 文件列表上方的一排：按路径筛选、全部展开 / 折叠、树 / 平铺切换
 pub fn file_list_bar(filter: &Entity<InputState>, on_fold: impl Fn(bool, &mut App) + Clone + 'static, cx: &App) -> impl IntoElement {
@@ -103,27 +100,117 @@ pub fn filter_input(window: &mut gpui::Window, cx: &mut App) -> Entity<InputStat
     cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
 }
 
-/// 文件夹行的公共部分：箭头、文件夹图标、名字、文件数
-pub fn folder_row(id: gpui::SharedString, row_key: &str, name: &str, count: usize, open: bool, depth: usize, compact: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
-    let p = palette(cx);
-    let _ = row_key;
+/// 文件行、文件夹行（以及和它们同列的栏标题、组标题）的高度：只渲染看得见的行的列表要求各行一样高
+pub const FILE_ROW_H: f32 = 30.;
+
+/// 树里一行的左内边距：每深一层多 16px。文件行的状态字母和文件夹的箭头同宽，文件名和文件夹名对齐
+fn indent(depth: Option<usize>) -> Pixels {
+    px(8. + depth.unwrap_or(0) as f32 * 16.)
+}
+
+/// 一行文件。全应用的文件列表（本地更改、提交详情和用它的拉取 / 合并请求、版本比较、贮藏，AI 审查）都用这一种行
+pub struct FileRow {
+    pub id: SharedString,
+    pub path: String,
+    pub old_path: Option<String>,
+    /// git 的状态字母，未跟踪是 '?'
+    pub status: char,
+    /// 树形显示时的层级；平铺时为 None，文件名后面跟淡色的目录
+    pub depth: Option<usize>,
+    pub selected: bool,
+    pub lines: Option<(u32, u32)>,
+    /// 被忽略规则命中：名字和图标变淡
+    pub dim: bool,
+    /// 悬停提示里路径后面再补的一句（状态的名字、AI 审查的状态）
+    pub note: Option<String>,
+}
+
+/// 悬停或选中时盖在行右端的操作按钮，平时不占位置：先铺一层不透明的底，再铺和行一样的悬停 / 选中色，盖住下面的行数
+fn hover_actions(group: SharedString, selected: bool, actions: AnyElement, p: &Palette) -> impl IntoElement {
     div()
-        .id(id.clone())
-        .group(id)
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
         .flex()
         .items_center()
-        .gap(px(4.))
-        .w_full()
-        .h(if compact { px(24.) } else { crate::theme::ROW })
-        .pl(px(12. + depth as f32 * 16.))
-        .pr(px(8.))
-        .text_color(p.muted)
-        .when(compact, |s| s.text_size(FS_SM))
-        .hover(|s| s.bg(p.hover).text_color(p.text))
-        .child(icon(if open { Icon::Down } else { Icon::Right }, px(12.), p.muted))
-        .child(icon(Icon::Folder, px(14.), p.muted))
-        .child(div().min_w_0().truncate().font_family(MONO).child(name.to_owned()))
-        .child(div().flex_1().ml(px(4.)).text_size(FS_SM).opacity(0.7).child(count.to_string()))
+        .rounded_r(R_MD)
+        .bg(p.bg)
+        .when(!selected, |s| s.invisible().group_hover(group, |s| s.visible()))
+        .child(div().h_full().flex().items_center().gap(px(2.)).pl(px(6.)).pr(px(10.)).rounded_r(R_MD).bg(if selected { p.selection } else { p.hover }).child(actions))
+}
+
+/// 从左到右：`lead`（勾选框）、状态字母、文件图标、文件名（最后才缩）和淡色目录（先缩）、`mark`（风险点）、`+N −M`。
+/// 选中时铺选中底、左边一条强调色轨；`actions` 见 `hover_actions`。
+/// 返回的是整行（左右各缩 6px 的圆角底在里面），点击、右键、拖动挂在它上面
+pub fn file_row(r: FileRow, lead: Option<AnyElement>, mark: Option<AnyElement>, actions: Option<AnyElement>, cx: &App) -> Stateful<Div> {
+    let p = palette(cx).clone();
+    let trimmed = r.path.trim_end_matches('/');
+    let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned();
+    let dir = r.depth.is_none().then(|| trimmed.rsplit_once('/').map(|(d, _)| format!("{d}/"))).flatten();
+    let tip: SharedString = match (&r.old_path, &r.note) {
+        (Some(old), Some(note)) => format!("{old} → {} · {note}", r.path).into(),
+        (Some(old), None) => format!("{old} → {}", r.path).into(),
+        (None, Some(note)) => format!("{} · {note}", r.path).into(),
+        (None, None) => r.path.clone().into(),
+    };
+    let group = r.id.clone();
+    let selected = r.selected;
+    let counts = r.lines.filter(|&(a, d)| a + d > 0).map(|(a, d)| change_counts(a, d, &p));
+    let inner = div()
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .h(px(FILE_ROW_H))
+        .pl(if r.depth.is_some() { indent(r.depth) } else { px(10.) })
+        .pr(px(16.))
+        .rounded(R_MD)
+        .when(selected, |s| s.bg(p.selection).child(rail(&p)))
+        .when(!selected, |s| s.group_hover(group.clone(), |s| s.bg(p.hover)))
+        .children(lead)
+        .child(div().flex_none().w(px(14.)).flex().justify_center().text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(if r.dim { p.muted } else { status_color(r.status, &p) }).child(r.status.to_string()))
+        .child(div().flex_none().when(r.dim, |d| d.opacity(0.5)).child(file_icon(&r.path, px(14.), cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_baseline()
+                .gap(px(6.))
+                .overflow_hidden()
+                .child(div().min_w_0().truncate().text_color(if r.dim { p.muted } else { p.text }).child(name))
+                .when_some(dir, |s, dir| s.child(div().min_w_0().flex_shrink(100.).truncate().text_size(FS_SM).text_color(p.muted).child(dir))),
+        )
+        .children(mark)
+        .children(counts)
+        .children(actions.map(|a| hover_actions(group.clone(), selected, a, &p)));
+    div().id(r.id).group(group).w_full().px(px(6.)).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)).child(inner)
+}
+
+/// 一行文件夹：箭头、文件夹图标、名字、文件数；`actions` 同文件行。点击折起或展开由调用方挂上去
+pub fn folder_row(id: SharedString, name: &str, count: usize, open: bool, depth: usize, actions: Option<AnyElement>, cx: &App) -> Stateful<Div> {
+    let p = palette(cx).clone();
+    let group = id.clone();
+    div().id(id).group(group.clone()).w_full().px(px(6.)).child(
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .h(px(FILE_ROW_H))
+            .pl(indent(Some(depth)))
+            .pr(px(16.))
+            .rounded(R_MD)
+            .text_size(FS_SM)
+            .text_color(p.muted)
+            .group_hover(group.clone(), |s| s.bg(p.hover).text_color(p.text))
+            .child(div().flex_none().w(px(14.)).flex().justify_center().child(icon(if open { Icon::Down } else { Icon::Right }, px(12.), p.muted)))
+            .child(icon(Icon::Folder, px(14.), p.muted))
+            .child(div().min_w_0().truncate().child(name.to_owned()))
+            .child(div().flex_none().child(count.to_string()))
+            .children(actions.map(|a| hover_actions(group, false, a, &p))),
+    )
 }
 
 // ---------- 文件图标 ----------

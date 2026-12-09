@@ -1,43 +1,51 @@
-//! 本地更改：左边未暂存、分组、已暂存、新提交四栏（可折叠、可拖动分隔线，没有组时分组栏不显示），右边是选中文件的 diff 或冲突。
+//! 本地更改：左边一个可滚动的列表，冲突（有冲突时）、未暂存、分组（有组时）、已暂存几栏各有一个可折叠的标题，
+//! 下面固定着提交框；右边是选中文件的 diff 或冲突。
 //! 文件行前的勾选标已审阅；审阅后又改过的文件，diff 默认只显示审阅后的改动。
 
 use crate::conflict_view::{ConflictEvent, ConflictView};
 use crate::dialog::{Field, Spec};
 use crate::diff_view::{self, Apply, DiffPrefs, DiffView, Mode, Pager};
-use crate::file_tree::{file_icon, file_list_bar, filter_input, folder_row, indent, tree_rows, TreeRow};
+use crate::file_tree::{file_list_bar, file_row, filter_input, folder_row, tree_rows, FileRow, TreeRow, FILE_ROW_H};
 use crate::git::{self, Session};
 use crate::i18n::{error_text, lookup, t};
 use crate::icons::{icon, Icon};
 use crate::layout::{self, layout, Key};
 use crate::menu::Item;
 use crate::repo_view::RepoView;
-use crate::theme::{palette, FS_MD, FS_SM, LH_BODY, MONO, PROSE, ROW, R_MD};
-use crate::ui::{btn, label};
+use crate::theme::{palette, FS_BASE, FS_SM, LH_BODY, R_MD};
+use crate::ui::{btn, label, name_only};
 use engine::groups::Group;
 use engine::status::Entry;
 use gpui::prelude::*;
-use gpui::{canvas, div, px, relative, uniform_list, App, Context, Entity, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window};
+use gpui::{div, px, relative, uniform_list, App, Context, Entity, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_component::scroll::ScrollableElement;
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// 左边四栏的序号，是 folded / sizes 的下标；前三栏是文件列表，也是 closed / scrolls 的下标
+/// 左边各栏的序号，是 folded 的下标；前三栏是文件列表，也是 closed 的下标
 const UNSTAGED: usize = 0;
 const GROUPS: usize = 1;
 const STAGED: usize = 2;
-const COMMIT: usize = 3;
-const DEFAULT_SIZES: [f32; 4] = [120., 120., 120., 170.];
+const CONFLICTS: usize = 3;
+/// 提交说明输入框的高度，约四行
+const COMPOSER_H: f32 = 88.;
 
-/// 文件列表里的一行
+/// 左边列表里的一行；各行一样高（FILE_ROW_H）
 enum Row {
+    /// 一栏的标题：栏的序号、显示的文件数、整栏文件的路径
+    Head(usize, String, Vec<String>),
+    /// 冲突文件：路径、是否已解决
+    Conflict(String, bool),
     /// 分组栏里一个组的标题：组的序号、组、组里的文件数
     Group(usize, Group, usize),
-    Tree(TreeRow<Entry>),
+    /// 某一栏里的文件或文件夹
+    Tree(usize, TreeRow<Entry>),
+    /// 工作区干净时未暂存栏下面的一句说明
+    Clean,
 }
 
 /// 拖动中的文件行或文件夹行：放到组标题上移进这个组，放到未暂存标题上移出分组
@@ -50,7 +58,7 @@ struct DraggedFiles {
 impl Render for DraggedFiles {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        div().px(px(12.)).py(px(4.)).rounded(R_MD).bg(p.raised).border_1().border_color(p.border).text_color(p.text).text_size(FS_SM).font_family(MONO).shadow(crate::theme::overlay_shadow(p)).child(self.label.clone())
+        div().px(px(12.)).py(px(4.)).rounded(R_MD).bg(p.raised).border_1().border_color(p.border).text_color(p.text).text_size(FS_SM).shadow(crate::theme::overlay_shadow(p)).child(self.label.clone())
     }
 }
 
@@ -71,11 +79,8 @@ pub struct WorkingCopy {
     filter: Entity<InputState>,
     /// 折起来的文件夹；分组栏里还有折起来的组（键是 `fold_key`），组里文件夹的键前面带上组的键
     closed: [HashSet<String>; 3],
-    scrolls: [UniformListScrollHandle; 3],
+    scroll: UniformListScrollHandle,
     folded: [bool; 4],
-    sizes: [f32; 4],
-    /// 各栏上一次布局时的实际高度，拖动起点用
-    heights: Rc<RefCell<[f32; 4]>>,
     request: usize,
     pub busy: bool,
     _subs: Vec<Subscription>,
@@ -132,10 +137,8 @@ impl WorkingCopy {
             filled: String::new(),
             filter,
             closed: Default::default(),
-            scrolls: [UniformListScrollHandle::new(), UniformListScrollHandle::new(), UniformListScrollHandle::new()],
+            scroll: UniformListScrollHandle::new(),
             folded: [false; 4],
-            sizes: DEFAULT_SIZES,
-            heights: Rc::new(RefCell::new(DEFAULT_SIZES)),
             request: 0,
             busy: false,
             _subs: subs,
@@ -222,6 +225,7 @@ impl WorkingCopy {
             return;
         }
         let untracked = !staged && entry.unstaged == Some('?');
+        let status = if staged { entry.staged } else { entry.unstaged };
         let opts = diff_view::options(cx);
         let (s, p) = (session.clone(), path.clone());
         let mode_name = if staged { "staged" } else if untracked { "untracked" } else { "unstaged" };
@@ -276,6 +280,7 @@ impl WorkingCopy {
                     this.diff.update(cx, |v, cx| {
                         // 要了审阅后的改动却没取到（快照被回收）就不给切换
                         v.since = (changed && (shown_since || !since)).then_some((shown_since, toggle));
+                        v.status = status;
                         if shown_since {
                             // 快照 → 现在的内容对不上暂存区，不能按块暂存或丢弃
                             v.set(Some(d), &path, Mode::Readonly, None, None, None, cx)
@@ -549,63 +554,16 @@ impl WorkingCopy {
         .detach();
     }
 
-    /// 这一栏展开着：没折起来；分组栏还要有组才显示
-    fn open(&self, index: usize, cx: &App) -> bool {
-        !self.folded[index] && (index != GROUPS || self.repo.upgrade().is_some_and(|r| !r.read(cx).groups.is_empty()))
-    }
-
-    fn next_open(&self, index: usize, cx: &App) -> Option<usize> {
-        (index + 1..4).find(|&i| self.open(i, cx))
-    }
-
-    /// 拖动两栏之间的分隔线：只在相邻的两个展开栏之间分配
-    /// 从当前实际高度出发，把第 index 栏加高 delta、下一个展开的栏相应变矮；拖动和方向键共用
-    fn resizer(&self, index: usize, cx: &mut Context<Self>) -> Option<impl Fn(f32, &mut App) + 'static> {
-        let next = self.next_open(index, cx)?;
-        // 起点按实际高度算（扣掉各栏的 80px 底），窗口缩放后也不跳动
-        let heights = *self.heights.borrow();
-        let drag: Vec<f32> = (0..4).map(|i| if self.open(i, cx) { (heights[i] - 80.).max(1.) } else { self.sizes[i] }).collect();
-        let me = cx.entity().downgrade();
-        Some(move |delta: f32, cx: &mut App| {
-            let total = drag[index] + drag[next];
-            let first = (drag[index] + delta).clamp(1., total - 1.);
-            let _ = me.update(cx, |this, cx| {
-                for i in 0..4 {
-                    this.sizes[i] = if i == index { first } else if i == next { total - first } else { drag[i] };
-                }
-                cx.notify();
-            });
-        })
-    }
-
-    fn start_resize(&mut self, index: usize, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        if let Some(apply) = self.resizer(index, cx) {
-            layout::start(at, false, apply, cx);
-        }
-    }
-
     fn render_item(&mut self, e: &Entry, depth: Option<usize>, staged: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let t = t(cx);
         let s = if staged { e.staged } else { e.unstaged }.unwrap_or(' ');
-        let color = match s {
-            'A' | '?' => p.diff_added,
-            'D' => p.diff_deleted,
-            'U' => p.red,
-            'R' | 'C' => p.accent,
-            _ => p.orange,
-        };
         let selected = self.sel.as_ref().is_some_and(|(path, st)| *path == e.path && *st == staged);
         let disabled = self.disabled(cx);
         let path = e.path.clone();
-        let group: SharedString = format!("wc-{}-{}", staged as u8, e.path).into();
         let base = e.path.trim_end_matches('/').rsplit('/').next().unwrap_or(&e.path).to_owned();
-        let dir = e.path.trim_end_matches('/').rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
-        // 行内操作按钮只在悬停或选中时出现
-        let reveal = move |b: crate::ui::Btn, group: SharedString| div().when(!selected, |s| s.invisible().group_hover(group, |s| s.visible())).child(b);
         let entry = e.clone();
         let (p1, p2, p3, p4, p5) = (path.clone(), path.clone(), path.clone(), path.clone(), path.clone());
-        let status_tip = lookup(t.status, &s.to_string()).unwrap_or_default();
         // 已审阅标记：勾选框，审阅后又改过换成橙色方块；点它不选中这一行，连点两下也不会暂存
         let review = self.review(&e.path, cx);
         let review_tip = match review {
@@ -627,22 +585,37 @@ impl WorkingCopy {
                 Some(true) => div().size(px(12.)).rounded(px(3.)).border_1().border_color(p.orange).flex().items_center().justify_center().child(div().size(px(4.)).rounded_full().bg(p.orange)).into_any_element(),
                 _ => Checkbox::new("review-box").checked(review.is_some()).into_any_element(),
             });
-        let mut row = div()
-            .id(group.clone())
-            .group(group.clone())
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .h(ROW)
-            .pl(depth.map_or(px(12.), indent))
-            .pr(px(8.))
-            .when(selected, |s| s.bg(p.selection).shadow(crate::theme::select_bar(&p)))
-            .when(!selected, |s| s.hover(|s| s.bg(p.hover)))
-            .tooltip({
-                let tip: SharedString = path.clone().into();
-                move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-            })
+        let mut actions = div().flex().items_center().gap(px(2.));
+        if !staged && !e.conflicted {
+            actions = actions.child(btn(SharedString::from(format!("discard-{path}"))).small().quiet().danger().icon_size(Icon::Undo, px(14.)).disabled(disabled).tip(t.discard_file).on_click(cx.listener(move |this, _, window, cx| {
+                let _ = this.repo.update(cx, |r, cx| r.discard(vec![p3.clone()], window, cx));
+            })));
+        }
+        actions = actions.child(
+            btn(SharedString::from(format!("stage-{path}")))
+                .small()
+                .quiet()
+                .icon_size(if staged { Icon::Minus } else { Icon::Plus }, px(14.))
+                .disabled(disabled)
+                .tip(if staged { t.unstage_file } else { t.stage_file })
+                .on_click(cx.listener(move |this, _, _, cx| this.stage(vec![p4.clone()], staged, cx))),
+        );
+        let lines = self.repo.upgrade().and_then(|r| {
+            let counts = &r.read(cx).lines;
+            if staged { counts.staged.get(&e.path) } else { counts.unstaged.get(&e.path) }.copied()
+        });
+        let row = FileRow {
+            id: format!("wc-{}-{}", staged as u8, e.path).into(),
+            path: e.path.clone(),
+            old_path: if staged { e.old_path.clone() } else { None },
+            status: s,
+            depth,
+            selected,
+            lines,
+            dim: false,
+            note: lookup(t.status, &s.to_string()).map(str::to_owned),
+        };
+        file_row(row, Some(mark.into_any_element()), None, Some(actions.into_any_element()), cx)
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
                     return this.stage(vec![p1.clone()], staged, cx);
@@ -659,121 +632,96 @@ impl WorkingCopy {
                 let _ = this.repo.update(cx, |r, cx| r.work_file_menu(at, &entry, staged, move_to, window, cx));
             }))
             .when(!e.conflicted, |s| s.on_drag(DraggedFiles { paths: vec![path.clone()], label: base.clone().into() }, |d, _, _, cx| cx.new(|_| d.clone())))
-            .child(mark)
-            .child(div().id("status").flex_none().w(px(16.)).flex().justify_center().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(FS_SM).text_color(color).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(status_tip).build(window, cx)).child(s.to_string()))
-            .child(file_icon(&e.path, px(14.), cx))
-            .child(div().flex().flex_1().min_w_0().items_baseline().truncate().font_family(MONO).child(if base.is_empty() { e.path.clone() } else { base }).when(depth.is_none() && !dir.is_empty(), |s| s.child(div().ml(px(8.)).text_size(FS_SM).text_color(p.muted).child(dir))));
-        if !staged && !e.conflicted {
-            row = row.child(reveal(btn(SharedString::from(format!("discard-{path}"))).small().quiet().danger().icon_size(Icon::Undo, px(14.)).disabled(disabled).tip(t.discard_file).on_click(cx.listener(move |this, _, window, cx| {
-                let _ = this.repo.update(cx, |r, cx| r.discard(vec![p3.clone()], window, cx));
-            })), group.clone()));
-        }
-        row.child(reveal(
-            btn(SharedString::from(format!("stage-{path}")))
-                .small()
-                .quiet()
-                .icon_size(if staged { Icon::Minus } else { Icon::Plus }, px(14.))
-                .disabled(disabled)
-                .tip(if staged { t.unstage_file } else { t.stage_file })
-                .on_click(cx.listener(move |this, _, _, cx| this.stage(vec![p4.clone()], staged, cx))),
-            group,
-        ))
     }
 
-    /// 一个文件列表栏。`all`：整栏文件的路径，「全部暂存 / 取消」不受筛选影响；`rows`：筛选后的行，栏折起来时为空
-    fn render_group(&mut self, index: usize, title: &str, hint: &str, count: String, all: Vec<String>, rows: Vec<Row>, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 一栏的标题行：点击折叠，右边是这一栏的批量操作；栏的说明在悬停提示里。
+    /// `count`：显示的文件数（筛选时写「几 / 共几」）；`all`：整栏文件的路径，「全部暂存 / 取消」不受筛选影响。未暂存栏的标题接住从分组里拖出来的文件
+    fn render_head(&mut self, index: usize, count: String, all: Vec<String>, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx).clone();
         let t = t(cx);
+        let (title, hint) = match index {
+            UNSTAGED => (t.unstaged, t.unstaged_hint),
+            GROUPS => (t.groups.title, t.groups.hint),
+            STAGED => (t.staged, t.staged_hint),
+            _ => (t.conflict_files, ""),
+        };
         let staged = index == STAGED;
         let folded = self.folded[index];
         let disabled = self.disabled(cx);
         let total = all.len();
+        let tip: SharedString = if hint.is_empty() { name_only(title).to_owned().into() } else { format!("{} · {hint}", name_only(title)).into() };
         let ungroup = cx.listener(|this, d: &DraggedFiles, _, cx| this.move_to(d.paths.clone(), None, cx));
-        let mut title_row = div()
-            .when(index == UNSTAGED, |s| s.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(p.selection)).on_drop(ungroup))
+        let mut row = div()
+            .id(("section", index))
             .flex()
-            .flex_none()
             .items_center()
-            .gap(px(4.))
-            .min_h(px(36.))
+            .gap(px(6.))
+            .w_full()
+            .h(px(FILE_ROW_H))
             .pl(px(12.))
-            .pr(px(8.))
+            .pr(px(16.))
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.border)
             .text_size(FS_SM)
-            .text_color(p.muted)
-            .child(
-                div()
-                    .id(("section", index))
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(6.))
-                    .self_stretch()
-                    .cursor_pointer()
-                    .text_color(p.text)
-                    .font_weight(FontWeight::BOLD)
-                    .tooltip({
-                        let tip: SharedString = format!("{title} · {hint}").into();
-                        move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.folded[index] = !this.folded[index];
-                        cx.notify();
-                    }))
-                    .child(icon(if folded { Icon::Right } else { Icon::Down }, px(12.), p.text))
-                    .child(div().min_w_0().flex().child(div().flex_none().child(label(title, false))).child(div().flex_none().ml(px(8.)).font_weight(FontWeight::NORMAL).text_color(p.muted).child(count)).child(div().min_w_0().truncate().ml(px(8.)).font_weight(FontWeight::NORMAL).text_color(p.muted).child(hint.to_owned()))),
-            );
+            .font_weight(FontWeight::BOLD)
+            .cursor_pointer()
+            .when(index == UNSTAGED, |s| s.drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(p.selection)).on_drop(ungroup))
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.folded[index] = !this.folded[index];
+                cx.notify();
+            }))
+            .child(icon(if folded { Icon::Right } else { Icon::Down }, px(12.), p.muted))
+            .child(div().flex_none().child(label(title, false)))
+            .child(div().flex_none().font_weight(FontWeight::NORMAL).text_color(p.muted).child(count))
+            .child(div().flex_1());
         if index == UNSTAGED {
             let hide = diff_view::prefs(cx).hide_reviewed;
-            title_row = title_row.child(btn("hide-reviewed").small().quiet().icon_size(Icon::Filter, px(14.)).on(hide).tip(t.review.hide).on_click(|_, _, cx| diff_view::set_pref(cx, |p| p.hide_reviewed = !p.hide_reviewed)));
-            title_row = title_row.child(btn("discard-all").small().quiet().danger().text(t.discard_all).no_cmd().disabled(disabled || total == 0).tip(t.discard_all).on_click(cx.listener(|this, _, window, cx| {
-                let _ = this.repo.update(cx, |r, cx| r.discard(Vec::new(), window, cx));
-            })));
+            row = row
+                .child(btn("hide-reviewed").small().quiet().icon_size(Icon::Filter, px(14.)).on(hide).tip(t.review.hide).on_click(|_, _, cx| diff_view::set_pref(cx, |p| p.hide_reviewed = !p.hide_reviewed)))
+                .child(btn("discard-all").small().quiet().danger().icon_size(Icon::Undo, px(14.)).disabled(disabled || total == 0).tip(t.discard_all).on_click(cx.listener(|this, _, window, cx| {
+                    let _ = this.repo.update(cx, |r, cx| r.discard(Vec::new(), window, cx));
+                })));
         }
-        title_row = if index == GROUPS {
-            title_row.child(btn("new-group").small().text(t.groups.new_group).no_cmd().disabled(disabled).tip(t.groups.new_group).on_click(cx.listener(|this, _, window, cx| this.new_group(Vec::new(), window, cx))))
-        } else {
-            let all2 = all.clone();
-            title_row.child(
+        row = match index {
+            GROUPS => row.child(btn("new-group").small().text(t.groups.new_group).no_cmd().disabled(disabled).tip(t.groups.new_group).on_click(cx.listener(|this, _, window, cx| this.new_group(Vec::new(), window, cx)))),
+            UNSTAGED | STAGED => row.child(
                 btn(("stage-all", index))
                     .small()
                     .text(if staged { t.unstage_all } else { t.stage_all })
                     .no_cmd()
                     .disabled(disabled || total == 0)
                     .tip(if staged { t.unstage_all } else { t.stage_all })
-                    .on_click(cx.listener(move |this, _, _, cx| this.stage(all2.clone(), staged, cx))),
-            )
+                    .on_click(cx.listener(move |this, _, _, cx| this.stage(all.clone(), staged, cx))),
+            ),
+            _ => row,
         };
-        // 只渲染看得见的行：几百个改动文件时每一帧不再把整张列表排一遍
-        let tree = diff_view::prefs(cx).tree;
-        let rows = Rc::new(rows);
-        let list = uniform_list(
-            ("items", index),
-            rows.len(),
-            cx.processor(move |this: &mut WorkingCopy, range: Range<usize>, _window: &mut Window, cx: &mut Context<WorkingCopy>| {
-                range
-                    .map(|ix| match &rows[ix] {
-                        Row::Group(i, g, count) => this.render_group_row(*i, g, *count, cx),
-                        Row::Tree(r) => match &r.item {
-                            Some(e) => this.render_item(e, tree.then_some(r.depth), staged, cx).into_any_element(),
-                            None => this.render_folder(index, r, cx),
-                        },
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.scrolls[index])
-        .size_full();
-        // 整个工作区都干净时在未暂存的列表里说明
-        let clean = index == UNSTAGED && self.repo.upgrade().is_some_and(|r| r.read(cx).entries.is_empty());
-        let list = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(list)
-            .vertical_scrollbar(&self.scrolls[index])
-            .when(clean, |s| s.child(div().absolute().top_0().left_0().right_0().p(px(16.)).text_color(p.muted).font_family(PROSE).child(t.clean)));
-        self.section(index, title_row, list.into_any_element(), cx)
+        row.into_any_element()
+    }
+
+    /// 冲突列表里的一个文件：✓ 已解决、! 还没解决；点开右边是冲突对比
+    fn render_conflict(&mut self, path: &str, ok: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = t(cx);
+        let p1 = path.to_owned();
+        let row = FileRow {
+            id: format!("conflict-{path}").into(),
+            path: path.to_owned(),
+            old_path: None,
+            status: if ok { '✓' } else { '!' },
+            depth: None,
+            selected: self.sel.as_ref().is_some_and(|(p0, _)| p0 == path),
+            lines: None,
+            dim: false,
+            note: Some((if ok { t.conflict_resolved } else { t.conflict_open }).to_owned()),
+        };
+        file_row(row, None, None, None, cx)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.sel = Some((p1.clone(), ok));
+                this.load(cx);
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     /// 分组栏里一个组的标题行：点击折叠，「提交」只提交这个组；把文件拖到这里就移进这个组
@@ -785,17 +733,13 @@ impl WorkingCopy {
         let blocked = self.repo.upgrade().is_some_and(|r| r.read(cx).refs.in_progress.is_some());
         let can = self.can_commit_group(group, cx);
         let tip: SharedString = group.name.clone().into();
+        let id: SharedString = format!("group-{index}").into();
         div()
-            .id(("group", index))
-            .flex()
-            .items_center()
-            .gap(px(6.))
+            .id(id.clone())
+            .group(id.clone())
             .w_full()
-            .h(ROW)
-            .pl(px(12.))
-            .pr(px(8.))
+            .px(px(6.))
             .cursor_pointer()
-            .hover(|s| s.bg(p.hover))
             .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(p.selection))
             .on_drop(cx.listener(move |this, d: &DraggedFiles, _, cx| this.move_to(d.paths.clone(), Some(index), cx)))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
@@ -806,12 +750,23 @@ impl WorkingCopy {
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.group_menu(index, ev.position, window, cx)))
-            .child(icon(if open { Icon::Down } else { Icon::Right }, px(12.), p.text))
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title(&group.name).to_owned()))
-            .child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(if count == 0 { t.groups.empty.to_owned() } else { count.to_string() }))
-            .child(btn(("commit-group", index)).small().text(t.groups.commit).no_cmd().disabled(!can).tip(if blocked { t.groups.commit_blocked } else { t.groups.commit_tip }).on_click(cx.listener(move |this, _, window, cx| this.commit_group(index, window, cx))))
-            .child(btn(("group-menu", index)).small().quiet().icon_size(Icon::More, px(14.)).tip(t.groups.more).on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| this.group_menu(index, ev.position(), window, cx))))
-            .into_any_element()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .h(px(FILE_ROW_H))
+                    .pl(px(8.))
+                    .pr(px(10.))
+                    .rounded(R_MD)
+                    .group_hover(id, |s| s.bg(p.hover))
+                .child(div().flex_none().w(px(14.)).flex().justify_center().child(icon(if open { Icon::Down } else { Icon::Right }, px(12.), p.muted)))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(title(&group.name).to_owned()))
+                .child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(if count == 0 { t.groups.empty.to_owned() } else { count.to_string() }))
+                .child(btn(("commit-group", index)).small().text(t.groups.commit).no_cmd().disabled(!can).tip(if blocked { t.groups.commit_blocked } else { t.groups.commit_tip }).on_click(cx.listener(move |this, _, window, cx| this.commit_group(index, window, cx))))
+                .child(btn(("group-menu", index)).small().quiet().icon_size(Icon::More, px(14.)).tip(t.groups.more).on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| this.group_menu(index, ev.position(), window, cx)))),
+        )
+        .into_any_element()
     }
 
     fn render_folder(&mut self, index: usize, row: &TreeRow<Entry>, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -824,79 +779,112 @@ impl WorkingCopy {
         let discardable: Vec<String> = row.items.iter().filter(|e| !e.conflicted).map(|e| e.path.clone()).collect();
         // 冲突文件不能分组
         let movable = discardable.clone();
-        let group: SharedString = format!("folder-{index}-{}", row.key).into();
-        let show = move |b: crate::ui::Btn, g: SharedString| div().invisible().group_hover(g, |s| s.visible()).child(b);
         let dragged = DraggedFiles { paths: movable.clone(), label: row.name.clone().into() };
         let menu = cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
             let item = this.move_menu(movable.clone(), cx);
             this.show_menu(ev.position, vec![item], window, cx);
         });
-        let mut f = folder_row(group.clone(), &row.key, &row.name, row.items.len(), row.open, row.depth, false, cx)
+        let mut actions = div().flex().items_center().gap(px(2.));
+        if !staged {
+            actions = actions.child(btn(SharedString::from(format!("discard-dir-{}", row.key))).small().quiet().danger().icon_size(Icon::Undo, px(14.)).disabled(disabled || discardable.is_empty()).tip(t.file_list.discard_folder).on_click(cx.listener(move |this, _, window, cx| {
+                let d = discardable.clone();
+                let _ = this.repo.update(cx, |r, cx| r.discard(d, window, cx));
+            })));
+        }
+        actions = actions.child(btn(SharedString::from(format!("stage-dir-{}", row.key))).small().quiet().icon_size(if staged { Icon::Minus } else { Icon::Plus }, px(14.)).disabled(disabled).tip(if staged { t.file_list.unstage_folder } else { t.file_list.stage_folder }).on_click(cx.listener(move |this, _, _, cx| this.stage(paths.clone(), staged, cx))));
+        folder_row(format!("folder-{index}-{}", row.key).into(), &row.name, row.items.len(), row.open, row.depth, Some(actions.into_any_element()), cx)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.closed[index].remove(&key) {
                     this.closed[index].insert(key.clone());
                 }
                 cx.notify();
             }))
-            .when(!dragged.paths.is_empty(), |s| s.on_mouse_down(MouseButton::Right, menu).on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone())));
-        if !staged {
-            f = f.child(show(btn(SharedString::from(format!("discard-dir-{}", row.key))).small().quiet().danger().icon_size(Icon::Undo, px(14.)).disabled(disabled || discardable.is_empty()).tip(t.file_list.discard_folder).on_click(cx.listener(move |this, _, window, cx| {
-                let d = discardable.clone();
-                let _ = this.repo.update(cx, |r, cx| r.discard(d, window, cx));
-            })), group.clone()));
-        }
-        f.child(show(btn(SharedString::from(format!("stage-dir-{}", row.key))).small().quiet().icon_size(if staged { Icon::Minus } else { Icon::Plus }, px(14.)).disabled(disabled).tip(if staged { t.file_list.unstage_folder } else { t.file_list.stage_folder }).on_click(cx.listener(move |this, _, _, cx| this.stage(paths.clone(), staged, cx))), group))
+            .when(!dragged.paths.is_empty(), |s| s.on_mouse_down(MouseButton::Right, menu).on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone())))
             .into_any_element()
     }
 
-    /// 一栏：标题加内容。展开时按比例分高度（至少 80px），折起来只剩标题
-    fn section(&mut self, index: usize, title: impl IntoElement, body: gpui::AnyElement, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let p = palette(cx);
-        let folded = self.folded[index];
-        let heights = self.heights.clone();
-        let measure = canvas(move |b, _, _| heights.borrow_mut()[index] = f32::from(b.size.height), |_, _, _, _| {}).absolute().size_full();
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .border_b_1()
-            .border_color(p.border)
-            .when(folded, |s| s.flex_none().h(px(37.)))
-            .when(!folded, |s| s.flex_grow(self.sizes[index]).flex_basis(px(80.)).min_h(px(80.)))
-            .child(measure)
-            .child(title)
-            .when(!folded, |s| s.child(body))
-            .into_any_element()
-    }
-
-    fn divider(&mut self, index: usize, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !self.open(index, cx) || self.next_open(index, cx).is_none() {
-            return None;
+    /// 底部固定的提交框：作者和「修改身份」、提交说明（右上角是最近的提交信息）、提交前检查、修改上一个提交、提交按钮。
+    /// 不跟着上面的列表滚动，提交按钮一直看得见
+    fn render_composer(&mut self, repo: &Entity<RepoView>, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx).clone();
+        let t = t(cx);
+        let (identity, check_cmd, check_auto, checking, check_result, repo_busy) = {
+            let r = repo.read(cx);
+            (r.identity.clone(), r.workflow.check_command.clone(), r.workflow.check_before_commit, r.checking, r.check_result.clone(), r.busy)
+        };
+        let amend = self.amend;
+        let ident = identity.as_ref().and_then(|i| if amend { i.committer.clone() } else { i.author.clone() }).unwrap_or_else(|| t.identity_missing.into());
+        let disabled = self.disabled(cx) || repo_busy;
+        let mut col = div().flex().flex_col().flex_none().gap(px(8.)).px(px(12.)).py(px(10.)).bg(p.surface).border_t_1().border_color(p.border);
+        if !self.error.is_empty() {
+            col = col.child(div().id("wc-error").flex_none().h_auto().max_h(px(96.)).overflow_y_scrollbar().pr(px(12.)).text_size(FS_SM).text_color(p.red_text).child(error_text(cx, &self.error)));
         }
-        let me = cx.entity().downgrade();
-        let (me2, me3) = (me.clone(), me.clone());
-        Some(
-            layout::bar(
-                ("wc-divider", index),
-                false,
-                move |at, cx| {
-                    let _ = me.update(cx, |this, cx| this.start_resize(index, at, cx));
-                },
-                move |cx| {
-                    let _ = me2.update(cx, |this, cx| {
-                        this.sizes = DEFAULT_SIZES;
-                        cx.notify();
-                    });
-                },
-                move |delta, cx| {
-                    // 先取出调整函数再调用：它自己会更新这个视图，不能嵌在 update 里
-                    if let Some(apply) = me3.update(cx, |this, cx| this.resizer(index, cx)).ok().flatten() {
-                        apply(delta, cx);
+        col = col.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .text_size(FS_SM)
+                .child(div().flex_none().font_weight(FontWeight::BOLD).child(if amend { t.committer } else { t.commit_identity }))
+                .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(ident))
+                .child(btn("edit-identity").small().quiet().text(t.edit_identity).disabled(disabled).tip(t.edit_identity).on_click(cx.listener(|this, _, window, cx| {
+                    let _ = this.repo.update(cx, |r, cx| r.edit_identity(window, cx));
+                }))),
+        );
+        if amend {
+            col = col.child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(t.amend_identity_hint));
+        } else if let Some(i) = identity.as_ref().filter(|i| i.committer.is_some() && i.committer != i.author) {
+            col = col.child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(format!("{}：{}", t.committer, i.committer.clone().unwrap_or_default())));
+        }
+        col = col.child(
+            div()
+                .relative()
+                .flex_none()
+                .h(px(COMPOSER_H))
+                // 捕获阶段：输入框自己会把回车当换行吃掉
+                .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.modifiers.control && e.keystroke.key == "enter" {
+                        cx.stop_propagation();
+                        this.commit(window, cx);
                     }
-                },
-                cx,
-            )
-            .into_any_element(),
+                }))
+                .child(gpui_component::input::Textarea::new(&self.message).h_full().text_size(FS_BASE).line_height(relative(LH_BODY)))
+                .child(div().absolute().top(px(4.)).right(px(6.)).child(btn("recent-messages").small().quiet().icon_size(Icon::History, px(14.)).tip(t.recent_messages).on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| this.recent(ev.position(), window, cx))))),
+        );
+        if !check_cmd.is_empty() {
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .text_size(FS_SM)
+                .child(btn("run-check").small().text(if checking { t.working } else { t.check.run }).disabled(checking || disabled).tip(format!("{} · {}", t.check.run, check_cmd)).on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this.repo.update(cx, |r, cx| r.run_check(cx).detach());
+                })))
+                .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(check_cmd.clone()));
+            row = match check_result {
+                Some(result) => row.child(btn("check-result").small().quiet().text(if result.ok { t.check.passed } else { t.check.failed }).tip(t.check.output).on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this.repo.update(cx, |r, cx| r.show_log_panel(cx));
+                }))),
+                None if check_auto => row.child(div().text_color(p.muted).whitespace_nowrap().child(t.check.auto_on)),
+                None => row,
+            };
+            col = col.child(row);
+        }
+        let can = self.can_commit(cx);
+        col.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().text_size(FS_SM).text_color(p.muted).child(Checkbox::new("amend").checked(amend).label(t.amend).on_click(cx.listener(|this, v: &bool, window, cx| this.toggle_amend(*v, window, cx)))))
+                .child(btn("ai-review").small().icon_size(Icon::Review, px(14.)).text(t.ai.open).tip(t.ai.open_tip).on_click(cx.listener(|this, _, window, cx| {
+                    let scope = engine::ai::scope::Scope { kind: engine::ai::scope::Kind::Worktree, ..Default::default() };
+                    let _ = this.repo.update(cx, |r, cx| r.open_ai(Some(scope), window, cx));
+                })))
+                .child(btn("commit").primary().text(t.commit).disabled(!can).tip(t.commit).on_click(cx.listener(|this, _, window, cx| this.commit(window, cx)))),
         )
     }
 }
@@ -906,60 +894,88 @@ impl Render for WorkingCopy {
         let p = palette(cx).clone();
         let t = t(cx);
         let Some(repo) = self.repo.upgrade() else { return div().into_any_element() };
-        let (identity, conflicts, prefill, check_cmd, check_auto, checking, check_result, repo_busy) = {
+        let (conflicts, prefill, clean) = {
             let r = repo.read(cx);
             let prefill = match (r.refs.in_progress, r.operation.as_ref()) {
                 (Some(what), Some(op)) if what != "rebase" && !op.message.is_empty() => op.message.clone(),
                 _ => r.workflow.template.clone(),
             };
-            (r.identity.clone(), r.conflicts(), prefill, r.workflow.check_command.clone(), r.workflow.check_before_commit, r.checking, r.check_result.clone(), r.busy)
+            (r.conflicts(), prefill, r.entries.is_empty())
         };
         self.prefill(prefill, window, cx);
         let query = self.filter.read(cx).value().trim().to_lowercase();
         let shown = |list: Vec<Entry>| -> Vec<Entry> { list.into_iter().filter(|e| query.is_empty() || e.path.to_lowercase().contains(&query)).collect() };
         let count = |shown: usize, total: usize| if shown == total { total.to_string() } else { (t.file_list.shown)(shown, total) };
         let (unstaged_all, groups, staged_all) = self.lists(cx);
-        let l = layout(cx);
+        let paths = |list: &[Entry]| list.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+        let (all0, all2) = (paths(&unstaged_all), paths(&staged_all));
+        let hide = diff_view::prefs(cx).hide_reviewed;
+        let shown0: Vec<Entry> = shown(unstaged_all).into_iter().filter(|e| !hide || self.review(&e.path, cx) != Some(false)).collect();
+        let shown2 = shown(staged_all);
 
-        let mut left = div().id("working-left").relative().flex().flex_col().flex_none().w(px(l.changes)).max_w(relative(0.5)).min_h_0().bg(p.surface);
+        // 一个列表从上到下：冲突（有时）、未暂存、分组（有组时）、已暂存，每栏一个可折叠的标题
+        let mut rows = Vec::new();
         if !conflicts.is_empty() {
             let resolved = conflicts.iter().filter(|c| c.1).count();
-            let mut box_ = div()
-                .id("conflict-list")
-                .flex_none()
-                .max_h(relative(0.3))
-                .overflow_y_scroll()
-                .border_b_1()
-                .border_color(p.border)
-                .child(div().flex().items_center().min_h(px(36.)).pl(px(12.)).pr(px(8.)).text_size(FS_SM).child(div().font_weight(FontWeight::BOLD).child(t.conflict_files)).child(div().ml(px(8.)).text_color(p.muted).child((t.conflict_progress)(resolved, conflicts.len()))));
-            for (path, ok) in conflicts {
-                let selected = self.sel.as_ref().is_some_and(|(p0, _)| *p0 == path);
-                let base = path.rsplit('/').next().unwrap_or(&path).to_owned();
-                let dir = path.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
-                let p1 = path.clone();
-                box_ = box_.child(
-                    div()
-                        .id(SharedString::from(format!("conflict-{path}")))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(ROW)
-                        .pl(px(12.))
-                        .pr(px(8.))
-                        .when(selected, |s| s.bg(p.selection))
-                        .when(!selected, |s| s.hover(|s| s.bg(p.hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sel = Some((p1.clone(), ok));
-                            this.load(cx);
-                            cx.notify();
-                        }))
-                        .child(div().id("mark").flex_none().w(px(16.)).flex().justify_center().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(FS_SM).text_color(if ok { p.diff_added } else { p.red }).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if ok { t.conflict_resolved } else { t.conflict_open }).build(window, cx)).child(if ok { "✓" } else { "!" }))
-                        .child(file_icon(&path, px(14.), cx))
-                        .child(div().flex().flex_1().min_w_0().truncate().child(base).child(div().ml(px(8.)).text_size(FS_SM).text_color(p.muted).child(dir))),
-                );
+            rows.push(Row::Head(CONFLICTS, (t.conflict_progress)(resolved, conflicts.len()), Vec::new()));
+            if !self.folded[CONFLICTS] {
+                rows.extend(conflicts.into_iter().map(|(path, ok)| Row::Conflict(path, ok)));
             }
-            left = left.child(box_);
         }
+        rows.push(Row::Head(UNSTAGED, count(shown0.len(), all0.len()), all0));
+        if clean {
+            rows.push(Row::Clean);
+        } else if !self.folded[UNSTAGED] {
+            rows.extend(self.rows(shown0, &self.closed[UNSTAGED], cx).into_iter().map(|r| Row::Tree(UNSTAGED, r)));
+        }
+        if !groups.is_empty() {
+            let files = groups.iter().map(|(_, items)| items.len()).sum();
+            rows.push(Row::Head(GROUPS, (t.groups.count)(groups.len(), files), Vec::new()));
+            for (i, (g, items)) in groups.iter().enumerate().filter(|_| !self.folded[GROUPS]) {
+                rows.push(Row::Group(i, g.clone(), items.len()));
+                let key = fold_key(&g.name);
+                if self.closed[GROUPS].contains(&key) {
+                    continue;
+                }
+                let closed: HashSet<String> = self.closed[GROUPS].iter().filter_map(|k| k.strip_prefix(&key)).map(str::to_owned).collect();
+                for mut r in self.rows(shown(items.clone()), &closed, cx) {
+                    // 树缩进到组标题下一层；文件夹的折叠键带上组的键，各组分开记
+                    r.depth += 1;
+                    if r.item.is_none() {
+                        r.key = format!("{key}{}", r.key);
+                    }
+                    rows.push(Row::Tree(GROUPS, r));
+                }
+            }
+        }
+        rows.push(Row::Head(STAGED, count(shown2.len(), all2.len()), all2));
+        if !self.folded[STAGED] {
+            rows.extend(self.rows(shown2, &self.closed[STAGED], cx).into_iter().map(|r| Row::Tree(STAGED, r)));
+        }
+        // 只渲染看得见的行：几百个改动文件时每一帧不再把整张列表排一遍
+        let tree = diff_view::prefs(cx).tree;
+        let rows = Rc::new(rows);
+        let list = uniform_list(
+            "wc-rows",
+            rows.len(),
+            cx.processor(move |this: &mut WorkingCopy, range: Range<usize>, _window: &mut Window, cx: &mut Context<WorkingCopy>| {
+                range
+                    .map(|ix| match &rows[ix] {
+                        Row::Head(index, count, all) => this.render_head(*index, count.clone(), all.clone(), cx),
+                        Row::Conflict(path, ok) => this.render_conflict(path, *ok, cx),
+                        Row::Group(i, g, count) => this.render_group_row(*i, g, *count, cx),
+                        Row::Tree(index, r) => match &r.item {
+                            Some(e) => this.render_item(e, tree.then_some(r.depth), *index == STAGED, cx).into_any_element(),
+                            None => this.render_folder(*index, r, cx),
+                        },
+                        Row::Clean => div().w_full().h(px(FILE_ROW_H)).flex().items_center().px(px(16.)).text_color(palette(cx).muted).child(t.clean).into_any_element(),
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+
         let me = cx.entity().downgrade();
         let fold = move |open: bool, cx: &mut App| {
             let _ = me.update(cx, |this, cx| {
@@ -977,175 +993,16 @@ impl Render for WorkingCopy {
                 cx.notify();
             });
         };
-        left = left.child(file_list_bar(&self.filter, fold, cx));
-        let paths = |list: &[Entry]| list.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
-        let (all0, all2) = (paths(&unstaged_all), paths(&staged_all));
-        let hide = diff_view::prefs(cx).hide_reviewed;
-        let shown0: Vec<Entry> = shown(unstaged_all).into_iter().filter(|e| !hide || self.review(&e.path, cx) != Some(false)).collect();
-        let shown2 = shown(staged_all);
-        let (count0, count2) = (count(shown0.len(), all0.len()), count(shown2.len(), all2.len()));
-        let rows0 = if self.folded[UNSTAGED] { Vec::new() } else { self.rows(shown0, &self.closed[UNSTAGED], cx).into_iter().map(Row::Tree).collect() };
-        let rows2 = if self.folded[STAGED] { Vec::new() } else { self.rows(shown2, &self.closed[STAGED], cx).into_iter().map(Row::Tree).collect() };
-        let g0 = self.render_group(UNSTAGED, t.unstaged, t.unstaged_hint, count0, all0, rows0, cx);
-        let g1 = (!groups.is_empty()).then(|| {
-            let files = groups.iter().map(|(_, items)| items.len()).sum();
-            let mut rows = Vec::new();
-            let shown_groups = if self.folded[GROUPS] { &groups[..0] } else { &groups[..] };
-            for (i, (g, items)) in shown_groups.iter().enumerate() {
-                rows.push(Row::Group(i, g.clone(), items.len()));
-                let key = fold_key(&g.name);
-                if self.closed[GROUPS].contains(&key) {
-                    continue;
-                }
-                let closed: HashSet<String> = self.closed[GROUPS].iter().filter_map(|k| k.strip_prefix(&key)).map(str::to_owned).collect();
-                for mut r in self.rows(shown(items.clone()), &closed, cx) {
-                    // 树缩进到组标题下一层；文件夹的折叠键带上组的键，各组分开记
-                    r.depth += 1;
-                    if r.item.is_none() {
-                        r.key = format!("{key}{}", r.key);
-                    }
-                    rows.push(Row::Tree(r));
-                }
-            }
-            self.render_group(GROUPS, t.groups.title, t.groups.hint, (t.groups.count)(groups.len(), files), Vec::new(), rows, cx)
-        });
-        let g2 = self.render_group(STAGED, t.staged, t.staged_hint, count2, all2, rows2, cx);
-        left = left.child(g0).children(self.divider(UNSTAGED, cx)).children(g1).children(self.divider(GROUPS, cx)).child(g2).children(self.divider(STAGED, cx));
-
-        // 新提交：作者、最近的提交信息、提交框、提交前检查、修改上一个提交
-        let amend = self.amend;
-        let ident = identity.as_ref().and_then(|i| if amend { i.committer.clone() } else { i.author.clone() }).unwrap_or_else(|| t.identity_missing.into());
-        let disabled = self.disabled(cx) || repo_busy;
-        // 左右边距和上面的筛选框一样，输入框、按钮的边对齐
-        let mut commit = div().id("commit-box").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap(px(8.)).px(px(8.)).py(px(12.));
-        if !self.error.is_empty() {
-            commit = commit.child(div().id("wc-error").flex_none().max_h(px(96.)).overflow_y_scroll().text_size(FS_SM).text_color(p.red).child(error_text(cx, &self.error)));
-        }
-        commit = commit.child(
-            div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(div().flex_1().min_w_0().truncate().text_size(FS_SM).font_weight(FontWeight::NORMAL).child(ident))
-                .child(btn("edit-identity").small().text(t.edit_identity).disabled(disabled).tip(t.edit_identity).on_click(cx.listener(|this, _, window, cx| {
-                    let _ = this.repo.update(cx, |r, cx| r.edit_identity(window, cx));
-                }))),
-        );
-        if amend {
-            commit = commit.child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(t.amend_identity_hint));
-        } else if let Some(i) = identity.as_ref().filter(|i| i.committer.is_some() && i.committer != i.author) {
-            commit = commit.child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(format!("{}：{}", t.committer, i.committer.clone().unwrap_or_default())));
-        }
-        commit = commit
-            .child(
-                div()
-                    .id("recent-messages")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(px(24.))
-                    .px(px(8.))
-                    .border_1()
-                    .border_color(p.border)
-                    .rounded(crate::theme::R_MD)
-                    .bg(p.bg)
-                    .text_size(FS_SM)
-                    .text_color(p.muted)
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(p.border))
-                    .child(div().flex_1().child(t.recent_messages))
-                    .child(icon(Icon::Down, px(12.), p.muted))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| this.recent(e.position, window, cx))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(96.))
-                    // 捕获阶段：输入框自己会把回车当换行吃掉
-                    .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                        if e.keystroke.modifiers.control && e.keystroke.key == "enter" {
-                            cx.stop_propagation();
-                            this.commit(window, cx);
-                        }
-                    }))
-                    .child(gpui_component::input::Textarea::new(&self.message).h_full().font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY))),
-            );
-        if !check_cmd.is_empty() {
-            let mut row = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(8.))
-                .text_size(FS_SM)
-                .child(btn("run-check").small().text(if checking { t.working } else { t.check.run }).disabled(checking || disabled).tip(format!("{} · {}", t.check.run, check_cmd)).on_click(cx.listener(|this, _, _, cx| {
-                    let _ = this.repo.update(cx, |r, cx| r.run_check(cx).detach());
-                })))
-                .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(p.muted).child(check_cmd.clone()));
-            row = match check_result {
-                Some(result) => row.child(
-                    btn("check-result")
-                        .small()
-                        .quiet()
-                        .text(if result.ok { t.check.passed } else { t.check.failed })
-                        .tip(t.check.output)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let _ = this.repo.update(cx, |r, cx| r.show_log_panel(cx));
-                        })),
-                ),
-                None if check_auto => row.child(div().text_color(p.muted).whitespace_nowrap().child(t.check.auto_on)),
-                None => row,
-            };
-            commit = commit.child(row);
-        }
-        let can = self.can_commit(cx);
-        commit = commit.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(div().min_w_0().text_size(FS_SM).text_color(p.muted).child(Checkbox::new("amend").checked(amend).label(t.amend).on_click(cx.listener(|this, v: &bool, window, cx| this.toggle_amend(*v, window, cx)))))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .gap(px(8.))
-                        .child(btn("ai-review").small().icon_size(Icon::Sparkle, px(14.)).text(t.ai.open).tip(t.ai.open_tip).on_click(cx.listener(|this, _, window, cx| {
-                            let scope = engine::ai::scope::Scope { kind: engine::ai::scope::Kind::Worktree, ..Default::default() };
-                            let _ = this.repo.update(cx, |r, cx| r.open_ai(Some(scope), window, cx));
-                        })))
-                        .child(btn("commit").primary().text(t.commit).disabled(!can).tip(t.commit).on_click(cx.listener(|this, _, window, cx| this.commit(window, cx)))),
-                ),
-        );
-        let title = div()
-            .flex()
+        let area = layout::area(cx);
+        let max = 720f32.min(area.w * 0.5);
+        let width = layout(cx).changes.min(max).max(260.);
+        let left = crate::ui::pane(&p)
+            .id("working-left")
+            .w(px(width))
             .flex_none()
-            .items_center()
-            .min_h(px(36.))
-            .pl(px(12.))
-            .pr(px(8.))
-            .child(
-                div()
-                    .id("section-commit")
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .text_size(FS_SM)
-                    .font_weight(FontWeight::BOLD)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.folded[COMMIT] = !this.folded[COMMIT];
-                        cx.notify();
-                    }))
-                    .child(icon(if self.folded[COMMIT] { Icon::Right } else { Icon::Down }, px(12.), p.text))
-                    .child(if amend { t.committer } else { t.commit_identity }),
-            );
-        let g3 = self.section(COMMIT, title, commit.into_any_element(), cx);
-        left = left.child(g3);
-
+            .child(div().flex_none().bg(p.surface).border_b_1().border_color(p.border).child(file_list_bar(&self.filter, fold, cx)))
+            .child(div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll))
+            .child(self.render_composer(&repo, cx));
         let right = if self.sel.is_some() && self.conflicted { self.conflict.clone().into_any_element() } else { self.diff.clone().into_any_element() };
         div()
             .flex()
@@ -1153,8 +1010,8 @@ impl Render for WorkingCopy {
             .min_w_0()
             .min_h_0()
             .child(left)
-            .child(layout::splitter("split-changes", Key::Changes, true, 260., 720., false, cx))
-            .child(div().flex().flex_1().min_w_0().child(right))
+            .child(layout::splitter("split-changes", Key::Changes, true, 260., max, false, cx))
+            .child(crate::ui::pane(&p).flex_1().child(right))
             .into_any_element()
     }
 }

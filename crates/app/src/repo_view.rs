@@ -15,7 +15,8 @@ use crate::layout::{self, layout, Key};
 use crate::menu::{Item, Menu};
 use crate::rules::{branch_name_ok, graph_key, short, split_upstream};
 use crate::store;
-use crate::theme::{alpha, palette, DISPLAY, FS_LG, FS_MD, FS_SM, MONO, PROSE, R_MD};
+use crate::theme::{alpha, palette, BAR_H, FS_MD, FS_SM, GAP, LH_BODY, R_MD, STRIP_H};
+use gpui_component::scroll::ScrollableElement;
 use crate::requests::Requests;
 use crate::tools::Tools;
 use crate::ui::{btn, name_only, sep};
@@ -28,7 +29,7 @@ use engine::groups::Group;
 use engine::identity::Identity;
 use engine::ops::{InProgress, Log, Op, ResetMode};
 use engine::refs::{Refs, Stash, Track, Worktree};
-use engine::status::Entry;
+use engine::status::{Entry, LineCounts};
 use engine::workflow::{Settings, Tools as ExternalTools};
 use futures::channel::oneshot;
 use futures::future::{FutureExt, Shared};
@@ -128,6 +129,8 @@ pub struct RepoView {
     pub groups: Vec<Group>,
     /// 已审阅的文件 → 审阅后有没有再改过，和 entries 同一次刷新读出
     pub reviews: HashMap<String, bool>,
+    /// 本地更改每个文件的增删行数，和 entries 同一次刷新读出
+    pub lines: LineCounts,
     pub identity: Option<Identity>,
     /// 进行中的操作在 Git 里记下的信息；没有进行中的操作时为 None
     pub operation: Option<Operation>,
@@ -160,9 +163,14 @@ pub struct RepoView {
     foreground_refresh: bool,
     /// 侧栏：筛选词、单击选中的引用、各分组是否展开
     pub sidebar: crate::sidebar::SidebarState,
+    /// 左边展开成完整的分支栏；收起时只剩 48px 的页面图标轨
+    pub drawer: bool,
     _subscriptions: Vec<Subscription>,
     _auto_sync: Option<Task<()>>,
 }
+
+/// 底部命令日志面板的高度
+const LOG_H: f32 = 180.;
 
 /// 按仓库路径记住的引用名单
 fn saved_list(cx: &App, key: &str, path: &str) -> Vec<String> {
@@ -264,6 +272,7 @@ impl RepoView {
             pinned: saved_list(cx, "pinnedBranches", &path),
             graph_prefs: store::get(cx, "graphView").unwrap_or_default(),
             sidebar: crate::sidebar::SidebarState::new(window, cx),
+            drawer: true,
             session,
             path,
             opener,
@@ -296,6 +305,7 @@ impl RepoView {
             entries: Vec::new(),
             groups: Vec::new(),
             reviews: HashMap::new(),
+            lines: LineCounts::default(),
             identity: None,
             operation: None,
             workflow: Settings::default(),
@@ -391,21 +401,27 @@ impl RepoView {
                     let operation = if refs.in_progress.is_some() { engine::conflict::operation(repo).ok().flatten() } else { None };
                     // 只有落后于上游时才可能撞上；多数刷新不用多跑这两条命令
                     let overlap = if refs.ahead_behind.is_some_and(|(_, behind)| behind > 0) { engine::refs::binary_overlap(repo).unwrap_or_default() } else { Vec::new() };
-                    let groups = engine::groups::load(repo, &entries);
-                    let reviews = engine::review::load(repo, &entries);
-                    (refs, stashes, worktrees, entries, groups, reviews, identity, workflow, tools, operation, overlap)
+                    // 行数要另跑两条 git，和读分组、审阅记录同时进行
+                    let (lines, groups, reviews) = std::thread::scope(|s| {
+                        let lines = s.spawn(|| engine::status::line_counts(repo, &entries));
+                        let groups = engine::groups::load(repo, &entries);
+                        let reviews = engine::review::load(repo, &entries);
+                        (lines.join().unwrap_or_default(), groups, reviews)
+                    });
+                    (refs, stashes, worktrees, entries, groups, reviews, lines, identity, workflow, tools, operation, overlap)
                 });
                 all
             },
             |this, result, cx| {
                 match result {
-                    Ok((refs, stashes, worktrees, entries, groups, reviews, identity, workflow, tools, operation, overlap)) => {
+                    Ok((refs, stashes, worktrees, entries, groups, reviews, lines, identity, workflow, tools, operation, overlap)) => {
                         this.refs = refs;
                         this.stashes = stashes;
                         this.worktrees = worktrees;
                         this.entries = entries;
                         this.groups = groups;
                         this.reviews = reviews;
+                        this.lines = lines;
                         this.identity = Some(identity);
                         this.workflow = workflow;
                         this.external_tools = tools;
@@ -616,7 +632,7 @@ impl RepoView {
 
     /// 只看 `name` 上有、`base` 上没有的提交
     fn compare_branch(&mut self, name: &str, base: &str, cx: &mut Context<Self>) {
-        self.view = View::History;
+        self.show(View::History);
         self.set_scope(vec![name.to_owned(), format!("^{base}")], cx).detach();
     }
 
@@ -672,8 +688,20 @@ impl RepoView {
         let (left, right, auto) = (self.compare_left.clone(), self.compare_right.clone(), self.compare_auto);
         let session = self.session.clone();
         self.tools = Some(cx.new(|cx| Tools::new(session, me, left, right, auto, window, cx)));
-        self.view = View::Tools;
+        self.show(View::Tools);
         cx.notify();
+    }
+
+    /// 切到另一页。看代码为主的「AI 审查」「本地更改」把左边收成图标轨，把宽度让给 diff；「提交历史」展开分支栏；其余页面保持原样
+    fn show(&mut self, view: View) {
+        if self.view != view {
+            self.drawer = match view {
+                View::History => true,
+                View::Ai | View::Changes => false,
+                _ => self.drawer,
+            };
+        }
+        self.view = view;
     }
 
     pub fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
@@ -690,7 +718,7 @@ impl RepoView {
         if view == View::Ai {
             return self.open_ai(None, window, cx);
         }
-        self.view = view;
+        self.show(view);
         cx.notify();
     }
 
@@ -704,7 +732,7 @@ impl RepoView {
                 self.ai = Some(cx.new(|cx| AiReview::new(session, me, scope, window, cx)));
             }
         }
-        self.view = View::Ai;
+        self.show(View::Ai);
         cx.notify();
     }
 
@@ -751,7 +779,7 @@ impl RepoView {
             refresh.await;
             let _ = this.update(cx, |this, cx| {
                 if this.refs.in_progress.is_some() {
-                    this.view = View::Changes;
+                    this.show(View::Changes);
                     cx.notify();
                 }
             });
@@ -806,7 +834,7 @@ impl RepoView {
     }
 
     pub fn view_stash(&mut self, name: String, cx: &mut Context<Self>) {
-        self.view = View::History;
+        self.show(View::History);
         self.selected_row = None;
         self.selected_id = None;
         self.sync_selection(cx);
@@ -832,7 +860,7 @@ impl RepoView {
             }
             return;
         };
-        self.view = View::History;
+        self.show(View::History);
         self.graph.update(cx, |g, _| g.scroll_to_row(row, true));
         self.select(row, id.to_owned(), cx);
     }
@@ -1847,7 +1875,7 @@ impl RepoView {
             items.push(Item::new(
                 t.file_menu.history,
                 self.act(cx, move |this, window, cx| {
-                    this.view = View::History;
+                    this.show(View::History);
                     let f = f.clone();
                     this.search.update(cx, |s, cx| s.file_history(f, window, cx));
                 }),
@@ -1964,6 +1992,8 @@ impl RepoView {
 
     // ---------- 渲染 ----------
 
+    /// 顶栏第二层：仓库工具栏。左边是分支栏开关、当前分支（名字和同步状态）、撤销 / 获取 / 拉取 / 推送，
+    /// 右边是贮藏、新建分支、命令日志、仓库设置、帮助。窗口变窄时先收起右侧三个辅助按钮的文字，再窄就全部只留图标
     fn render_header(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let t = t(cx);
@@ -1984,64 +2014,63 @@ impl RepoView {
             (t.commits)(self.count)
         };
         let detached = head.is_none();
-        let tone = if detached { p.orange } else { p.text };
         let in_progress = self.refs.in_progress.is_some();
         let no_undo = self.undos.is_empty();
         let show_log = self.show_log;
+        let drawer = self.drawer;
+        // 有提交还没推送时，推送是这一栏唯一的主按钮
+        let to_push = self.refs.ahead_behind.is_some_and(|(ahead, _)| ahead > 0);
         let head_for_push = head.clone();
-        // 左右两组工具等宽，当前分支才能落在正中；窗口变窄时先收起右侧三个辅助按钮的文字，再窄就全部只留图标
         let (texts, right_texts) = (width > 1100., width > 1360.);
         let named = |b: crate::ui::Btn, text: &str, show: bool| if show { b.px(px(8.)).text(name_only(text).to_owned()).no_cmd() } else { b };
-        let tools_left = div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .min_w_0()
-            .child(named(btn("undo").quiet().icon(Icon::Undo), t.undo, texts).disabled(busy || no_undo).tip(undo_tip).on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))))
-            .child(sep(cx))
-            .child(named(btn("fetch").quiet().icon(Icon::Fetch), t.fetch, texts).disabled(busy).tip(format!("{} · {}", t.fetch, ex.fetch.short)).on_click(cx.listener(|this, _, _, cx| this.exec_detached(Op::Fetch { background: false }, cx))))
-            .child(named(btn("pull").quiet().icon(Icon::Pull), t.pull, texts).disabled(busy || in_progress).tip(format!("{} · {}", t.pull, ex.pull.short)).on_click(cx.listener(|this, _, window, cx| this.pull(window, cx))))
-            .child(named(btn("push").quiet().icon(Icon::Push), t.push, texts).disabled(busy).tip(format!("{} · {}", t.push, ex.push.short)).on_click(cx.listener(move |this, _, window, cx| this.push(head_for_push.clone(), window, cx))));
+        let push = if to_push { btn("push").primary().icon(Icon::Push) } else { btn("push").quiet().icon(Icon::Push) };
         let current = div()
             .flex()
+            .flex_shrink(1.)
+            .min_w_0()
+            .max_w(px(340.))
             .items_center()
             .gap(px(8.))
-            .h(px(40.))
-            .max_w(relative(0.44))
-            .px(px(16.))
+            .h(px(28.))
+            .px(px(10.))
             .border_1()
             .border_color(if detached { alpha(p.orange, 0.45) } else { p.border })
             .rounded(R_MD)
-            .bg(if detached { alpha(p.orange, 0.14) } else { p.surface })
-            .text_color(tone)
-            .child(icon(Icon::Branch, px(18.), if detached { tone } else { p.muted }))
-            // 分支名和同步状态字号不同，两段文字按基线对齐。gpui 的文字不报基线，实际按行框底边对齐，两段基线相差 1px 以内
+            .bg(if detached { alpha(p.orange, p.tint) } else { p.surface })
+            .child(icon(Icon::Branch, px(14.), if detached { p.orange_text } else { p.muted }))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::BOLD).text_color(if detached { p.orange_text } else { p.text }).child(head.clone().unwrap_or_else(|| t.detached.into())))
+            .child(div().flex_none().w(px(1.)).h(px(14.)).bg(p.border_strong))
             .child(
                 div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(8.))
-                    .min_w_0()
-                    .child(div().min_w_0().truncate().font_family(DISPLAY).text_size(FS_LG).font_weight(FontWeight::SEMIBOLD).child(head.clone().unwrap_or_else(|| t.detached.into())))
-                    // 分隔线不跟基线走，在胶囊里上下居中
-                    .child(div().self_center().flex_none().w(px(1.)).h(px(16.)).bg(alpha(tone, 0.35)))
-                    .child(
-                        div()
-                            .id("ahead-behind")
-                            .flex_none()
-                            .text_color(p.muted)
-                            .text_size(FS_SM)
-                            .whitespace_nowrap()
-                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(t.ahead_behind_hint).build(window, cx))
-                            .child(state),
-                    ),
+                    .id("ahead-behind")
+                    .flex_none()
+                    .text_size(FS_SM)
+                    .text_color(p.muted)
+                    .whitespace_nowrap()
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(t.ahead_behind_hint).build(window, cx))
+                    .child(state),
             );
-        let tools_right = div()
+        let left = div()
             .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(4.))
+            .flex_1()
             .min_w_0()
+            .items_center()
+            .gap(px(4.))
+            .child(btn("toggle-drawer").quiet().icon(Icon::Sidebar).on(drawer).tip(if drawer { t.shell.hide_branches } else { t.shell.show_branches }).on_click(cx.listener(|this, _, _, cx| {
+                this.drawer = !this.drawer;
+                cx.notify();
+            })))
+            .child(current)
+            .child(sep(cx))
+            .child(named(btn("undo").quiet().icon(Icon::Undo), t.undo, texts).disabled(busy || no_undo).tip(undo_tip).on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))))
+            .child(named(btn("fetch").quiet().icon(Icon::Fetch), t.fetch, texts).disabled(busy).tip(format!("{} · {}", t.fetch, ex.fetch.short)).on_click(cx.listener(|this, _, _, cx| this.exec_detached(Op::Fetch { background: false }, cx))))
+            .child(named(btn("pull").quiet().icon(Icon::Pull), t.pull, texts).disabled(busy || in_progress).tip(format!("{} · {}", t.pull, ex.pull.short)).on_click(cx.listener(|this, _, window, cx| this.pull(window, cx))))
+            .child(named(push, t.push, texts).disabled(busy).tip(format!("{} · {}", t.push, ex.push.short)).on_click(cx.listener(move |this, _, window, cx| this.push(head_for_push.clone(), window, cx))));
+        let right = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
             .child(named(btn("stash").quiet().icon(Icon::Stash), t.stash, texts).disabled(busy).tip(format!("{} · {}", t.stash, ex.stash.short)).on_click(cx.listener(|this, _, window, cx| this.stash(window, cx))))
             .child(named(btn("new-branch").quiet().icon(Icon::Branch), t.new_branch, texts).disabled(busy).tip(format!("{} · {}", t.new_branch, ex.create_branch.short)).on_click(cx.listener(|this, _, window, cx| this.new_branch("HEAD".into(), window, cx))))
             .child(sep(cx))
@@ -2051,19 +2080,7 @@ impl RepoView {
             })))
             .child(named(btn("settings").quiet().icon(Icon::Settings), t.repository_settings, right_texts).disabled(busy).tip(t.repository_settings).on_click(cx.listener(|this, _, window, cx| this.repository_settings(window, cx))))
             .child(named(btn("help").quiet().icon(Icon::Help), t.help, right_texts).tip(t.help).on_click(cx.listener(|this, _, window, cx| this.help.update(cx, |h, cx| h.open(window, cx)))));
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(16.))
-            .min_h(px(56.))
-            .p(px(8.))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.border)
-            .child(div().flex_1().child(tools_left))
-            .child(current)
-            .child(div().flex_1().flex().justify_end().child(tools_right))
+        div().flex().flex_none().items_center().gap(px(12.)).h(BAR_H).px(px(12.)).bg(p.bg).border_b_1().border_color(p.border).child(left).child(right)
     }
 
     fn render_banners(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2114,7 +2131,6 @@ impl RepoView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_family(PROSE)
                             .text_size(FS_MD)
                             .when(!info.is_empty(), |s| s.child(div().truncate().font_weight(FontWeight::BOLD).child(info.join(" · "))))
                             .child(t.in_progress_hint),
@@ -2142,7 +2158,7 @@ impl RepoView {
     fn render_history(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let t = t(cx);
-        let mut pane = div().flex().flex_col().flex_1().min_w_0().child(self.search.clone());
+        let mut pane = crate::ui::pane(&p).flex_1().child(self.search.clone());
         if !self.scope.is_empty() {
             let loading = self.loading_all;
             let refs = self.scope_refs();
@@ -2175,35 +2191,34 @@ impl RepoView {
             } else {
                 t.no_commits.to_owned()
             };
-            pane.child(div().flex_1().p(px(16.)).font_family(PROSE).text_size(FS_MD).text_color(p.muted).child(text))
+            pane.child(div().flex_1().p(px(16.)).text_size(FS_MD).text_color(p.muted).child(text))
         };
         let l = layout(cx);
-        pane.child(layout::splitter("split-detail", Key::Detail, false, 120., 640., true, cx)).child(div().h(px(l.detail)).max_h(relative(0.62)).flex_none().flex().child(self.detail.clone()))
+        let area = layout::area(cx);
+        // 提交详情最高占工作区的 62%，分隔条用同一个上限
+        let max = 640f32.min(area.h * 0.62);
+        let detail_h = l.detail.min(max).max(120.);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(pane)
+            .child(layout::splitter("split-detail", Key::Detail, false, 120., max, true, cx))
+            .child(crate::ui::pane(&p).h(px(detail_h)).flex_none().child(self.detail.clone()))
     }
 
     fn render_log(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let t = t(cx);
-        let mut log = div()
-            .id("command-log")
-            .relative()
-            .flex_none()
-            .h(px(180.))
-            .overflow_y_scroll()
-            .px(px(16.))
-            .py(px(8.))
-            .border_t_1()
-            .border_color(p.border)
-            .bg(p.bg)
-            .font_family(MONO)
-            .text_size(FS_SM)
-            .line_height(relative(1.6));
+        let mut log = div().id("command-log").size_full().overflow_y_scrollbar().pl(px(16.)).pr(px(40.)).py(px(8.)).text_size(FS_SM).line_height(relative(LH_BODY));
         if self.logs.is_empty() {
-            log = log.child(div().text_color(p.muted).font_family(PROSE).child(t.log_empty));
+            log = log.child(div().text_color(p.muted).child(t.log_empty));
         }
         for entry in &self.logs {
             // 失败的命令除了变红还多一条竖线，不只靠颜色区分
-            let color = if entry.ok { p.text } else { p.red };
+            let color = if entry.ok { p.text } else { p.red_text };
             log = log.child(
                 div()
                     .mb(px(8.))
@@ -2211,10 +2226,10 @@ impl RepoView {
                     .border_l_2()
                     .border_color(if entry.ok { alpha(p.red, 0.) } else { p.red })
                     .child(div().text_color(color).child(format!("$ {}", entry.command)))
-                    .when(!entry.output.is_empty(), |s| s.child(div().text_color(if entry.ok { p.muted } else { p.red }).child(entry.output.clone()))),
+                    .when(!entry.output.is_empty(), |s| s.child(div().text_color(if entry.ok { p.muted } else { p.red_text }).child(entry.output.clone()))),
             );
         }
-        div().relative().child(log).child(div().absolute().top(px(8.)).right(px(16.)).child(btn("close-log").small().quiet().icon_size(Icon::Close, px(14.)).tip(t.close).on_click(cx.listener(|this, _, _, cx| {
+        crate::ui::pane(&p).relative().flex_1().h(px(LOG_H)).child(log).child(div().absolute().top(px(8.)).right(px(16.)).child(btn("close-log").small().quiet().icon_size(Icon::Close, px(14.)).tip(t.close).on_click(cx.listener(|this, _, _, cx| {
             this.show_log = false;
             cx.notify();
         }))))
@@ -2227,7 +2242,15 @@ impl Render for RepoView {
             self.activate(window, cx);
         }
         let l = layout(cx);
-        let vw = f32::from(window.viewport_size().width);
+        let viewport = window.viewport_size();
+        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        let gap = f32::from(GAP);
+        // 分支栏最宽占窗口的 36%，分隔条用同一个上限；收起时只剩图标轨
+        let side_max = 520f32.min(vw * 0.36);
+        let side_w = if self.drawer { l.sidebar.min(side_max).max(180.) } else { crate::sidebar::RAIL_W };
+        // 中间工作区的大小：窗口减去左栏和面板缝，高度再减去两层顶栏和命令日志。各页按它算栏位的比例上限
+        let log_h = if self.show_log { LOG_H + gap } else { 0. };
+        layout::set_area(layout::Area { w: vw - side_w - gap * 3., h: vh - f32::from(STRIP_H + BAR_H) - gap * 2. - log_h }, cx);
         let content = match self.view {
             View::History => self.render_history(cx).into_any_element(),
             View::Changes => self.working.clone().into_any_element(),
@@ -2236,6 +2259,16 @@ impl Render for RepoView {
             View::Requests => self.requests.clone().map_or_else(|| div().into_any_element(), |r| r.into_any_element()),
             View::Ai => self.ai.clone().map_or_else(|| div().into_any_element(), |a| a.into_any_element()),
         };
+        let side = if self.drawer {
+            div()
+                .flex()
+                .flex_none()
+                .child(div().w(px(side_w)).flex().flex_col().min_h_0().child(crate::sidebar::render(self, window, cx)))
+                .child(layout::splitter("split-sidebar", Key::Sidebar, true, 180., side_max, false, cx))
+                .into_any_element()
+        } else {
+            div().flex().flex_none().mr(GAP).child(crate::sidebar::icon_rail(self, cx)).into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -2243,15 +2276,7 @@ impl Render for RepoView {
             .min_h_0()
             .child(self.render_header(vw, cx))
             .children(self.render_banners(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(div().w(px(l.sidebar.min(vw * 0.36))).flex_none().flex().flex_col().child(crate::sidebar::render(self, window, cx)))
-                    .child(layout::splitter("split-sidebar", Key::Sidebar, true, 180., 520., false, cx))
-                    .child(div().flex().flex_1().min_w_0().child(content)),
-            )
-            .when(self.show_log, |s| s.child(self.render_log(cx)))
+            .child(div().flex().flex_1().min_h_0().p(GAP).child(side).child(div().flex().flex_1().min_w_0().min_h_0().child(content)))
+            .when(self.show_log, |s| s.child(div().flex().flex_none().px(GAP).pb(GAP).child(self.render_log(cx))))
     }
 }
