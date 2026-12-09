@@ -1,7 +1,7 @@
 """重新生成 THIRD_PARTY_NOTICES.txt：桌面版和扩展实际打包的第三方代码与字体的许可证。
 
 Rust 依赖取自 cargo metadata（Windows x64 目标，不含只在测试里用的依赖），许可证原文取自各 crate 目录里的
-LICENSE / COPYING / NOTICE 文件；扩展侧栏打包进去的 svelte 取自 node_modules；两套字体的许可证在 crates/app/assets。
+LICENSE / COPYING / NOTICE 文件；扩展侧栏打包进去的 svelte 取自 node_modules；字体 Maple Mono CN 的许可证在 crates/app/assets。
 相同的许可证原文只收一份，各条目按编号引用。依赖变了之后运行：python scripts/notices.py
 """
 import json
@@ -56,8 +56,6 @@ def main():
     # 扩展侧栏的提交图打包了 svelte 的运行时
     entries.append(npm_package("svelte"))
     assets = ROOT / "crates" / "app" / "assets"
-    entries.append(("Noto Serif SC (font) 2.003", "", "https://github.com/notofonts/noto-cjk", "OFL-1.1", [assets / "OFL-NotoSerifSC.txt"]))
-    entries.append(("LXGW WenKai (font) 1.530", "", "https://github.com/lxgw/LxgwWenKai", "OFL-1.1", [assets / "OFL-LXGWWenKai.txt"]))
     entries.append(("Maple Mono CN (font) 7.9", "", "https://github.com/subframe7536/maple-font", "OFL-1.1", [assets / "OFL-MapleMono.txt"]))
 
     texts: dict[str, int] = {}

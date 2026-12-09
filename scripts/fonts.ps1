@@ -1,29 +1,29 @@
-﻿# 下载界面用的三套开源字体（都带中文）到 crates/app/assets/fonts（不进 git，约 70 MB）。
-# 开发运行和打安装包前各跑一次；文件已在且哈希对得上就跳过。字体许可证都是 SIL OFL 1.1。
+﻿# 下载界面用的开源字体 Maple Mono CN（中英 2:1 等宽圆体，带中文）到 crates/app/assets/fonts（不进 git，约 37 MB）。
+# 开发运行和打安装包前各跑一次；文件已在且哈希对得上就跳过。字体许可证是 SIL OFL 1.1。
+# 只随约 140 MB 的压缩包发布：缺哪个字重才下载一次压缩包，从里面取出常规和粗体两个文件，界面的粗体是真字重
 $dir = "$PSScriptRoot\..\crates\app\assets\fonts"
 New-Item -ItemType Directory -Force $dir | Out-Null
+$zipUrl = 'https://github.com/subframe7536/maple-font/releases/download/v7.9/MapleMono-CN.zip'
 $fonts = @(
-    # 标题和名字：思源宋体（可变字重）
-    @{ Name = 'NotoSerifSC-VF.ttf'; Url = 'https://github.com/notofonts/noto-cjk/raw/Serif2.003/Serif/Variable/TTF/Subset/NotoSerifSC-VF.ttf'; Sha256 = '5326cfb097e3ab26fcb39329752b5c0a439bf8d5c4649520e4b492939c352a09' },
-    # 给人读的整段话：霞鹜文楷
-    @{ Name = 'LXGWWenKai-Regular.ttf'; Url = 'https://github.com/lxgw/LxgwWenKai/releases/download/v1.530/LXGWWenKai-Regular.ttf'; Sha256 = '2d73eea94ad808999d90c0000c239a84a33b09d4bc6ab6c5b8bbf1eda8a7fc8b' },
-    # 代码、哈希、路径：Maple Mono CN，中文正好两个英文字符宽。只随约 140 MB 的压缩包发布，从里面取出 Regular 一个文件
-    @{ Name = 'MapleMono-CN-Regular.ttf'; Url = 'https://github.com/subframe7536/maple-font/releases/download/v7.9/MapleMono-CN.zip'; Sha256 = 'e6338c3dca9a3bed3fb81f43c8bb8feca3b6ad54829f5a3229527d030a321dbd' }
+    @{ Name = 'MapleMono-CN-Regular.ttf'; Sha256 = 'e6338c3dca9a3bed3fb81f43c8bb8feca3b6ad54829f5a3229527d030a321dbd' },
+    @{ Name = 'MapleMono-CN-Bold.ttf'; Sha256 = '99254c34b3fe3214fd4b5d39ceb7bdf9f2be5d4f99efc75bf3a9705f8f8b318e' }
 )
-foreach ($f in $fonts) {
+$missing = @($fonts | Where-Object {
+    $path = Join-Path $dir $_.Name
+    -not ((Test-Path $path) -and (Get-FileHash $path -Algorithm SHA256).Hash -eq $_.Sha256)
+})
+if ($missing.Count -eq 0) { return }
+$zip = Join-Path $dir 'MapleMono-CN.zip'
+Invoke-WebRequest $zipUrl -OutFile $zip -UseBasicParsing
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [IO.Compression.ZipFile]::OpenRead($zip)
+foreach ($f in $missing) {
     $path = Join-Path $dir $f.Name
-    if ((Test-Path $path) -and (Get-FileHash $path -Algorithm SHA256).Hash -eq $f.Sha256) { continue }
-    if ($f.Url.EndsWith('.zip')) {
-        $zip = "$path.zip"
-        Invoke-WebRequest $f.Url -OutFile $zip -UseBasicParsing
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry($f.Name), $path, $true)
-        $archive.Dispose()
-        Remove-Item $zip
-    } else {
-        Invoke-WebRequest $f.Url -OutFile $path -UseBasicParsing
-    }
-    $hash = (Get-FileHash $path -Algorithm SHA256).Hash
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry($f.Name), $path, $true)
+}
+$archive.Dispose()
+Remove-Item $zip
+foreach ($f in $missing) {
+    $hash = (Get-FileHash (Join-Path $dir $f.Name) -Algorithm SHA256).Hash
     if ($hash -ne $f.Sha256) { throw "$($f.Name) SHA-256 mismatch: $hash" }
 }

@@ -39,12 +39,12 @@ use gpui::{px, size, App, AppContext, Bounds, KeyBinding, TitlebarOptions, Windo
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-/// 打包的三套字体：安装版在 exe 旁的 fonts 目录，开发时在 crates/app/assets/fonts（scripts/fonts.ps1 下载）。
+/// 打包的 Maple Mono CN 常规和粗体：安装版在 exe 旁的 fonts 目录，开发时在 crates/app/assets/fonts（scripts/fonts.ps1 下载）。
 /// 找不到时不报错，界面退回系统字体。
 fn load_fonts(cx: &mut App) {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("fonts")));
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
-    let fonts: Vec<Cow<'static, [u8]>> = ["NotoSerifSC-VF.ttf", "LXGWWenKai-Regular.ttf", "MapleMono-CN-Regular.ttf"]
+    let fonts: Vec<Cow<'static, [u8]>> = ["MapleMono-CN-Regular.ttf", "MapleMono-CN-Bold.ttf"]
         .iter()
         .filter_map(|name| exe.iter().chain([&dev]).find_map(|dir| std::fs::read(dir.join(name)).ok()))
         .map(Cow::Owned)
