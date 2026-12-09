@@ -4,7 +4,8 @@ use crate::author::{self, author_key};
 use crate::git::{self, Session};
 use crate::i18n::t;
 use crate::layout::{self, layout, Key};
-use crate::theme::{alpha, palette, select_bar, Palette, FS_SM, MONO, PROSE, R_MD, R_SM, ROW};
+use crate::rules::short;
+use crate::theme::{alpha, palette, Palette, FS_SM, R_MD, R_SM, ROW};
 use crate::time::fmt_time;
 use crate::ui::chip;
 use gpui_component::scroll::ScrollableElement;
@@ -12,7 +13,7 @@ use engine::graph::Row;
 use engine::refs::Ref;
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, point, px, uniform_list, Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton, PathBuilder, Pixels, Point,
+    canvas, div, point, px, uniform_list, Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton, PathBuilder, Pixels, Point, SharedString,
     ScrollStrategy, UniformListScrollHandle, Window,
 };
 use std::cell::Cell;
@@ -200,17 +201,40 @@ fn paint_lanes(row: &Row, head: bool, selected: bool, dim: bool, max_lanes: usiz
     }
 }
 
+/// 一行提交最多显示的引用标签数，其余折成「+N」
+const MAX_BADGES: usize = 2;
+
+/// 引用标签：本地分支 surface 底、粗体，名字前一个 8px 灰方点；标签名字前一个橙方点；远程分支只有边框。名字太长时省略
 fn badge(r: &Ref, p: &Palette) -> impl IntoElement {
-    let short = r.name.trim_start_matches("refs/heads/").trim_start_matches("refs/tags/").trim_start_matches("refs/remotes/").to_owned();
-    let el = div().flex_none().mr(px(8.)).px(px(6.)).py(px(1.)).rounded(R_SM).text_size(FS_SM).border_1().text_color(p.text).max_w(px(240.)).truncate();
-    if r.name.starts_with("refs/heads/") {
-        // 本地分支：surface 底、粗体，名字前一个 8px 的强调色方点
-        el.flex().items_center().gap(px(6.)).font_weight(FontWeight::BOLD).bg(p.surface).border_color(p.border).child(div().size(px(8.)).rounded(px(2.)).bg(p.muted)).child(short)
+    let el = div().flex().items_center().gap(px(6.)).min_w_0().max_w(px(160.)).h(px(20.)).px(px(6.)).rounded(R_SM).text_size(FS_SM).border_1().border_color(p.border).text_color(p.text);
+    let el = if r.name.starts_with("refs/heads/") {
+        el.font_weight(FontWeight::BOLD).bg(p.surface).child(div().flex_none().size(px(8.)).rounded(px(2.)).bg(p.muted))
     } else if r.name.starts_with("refs/tags/") {
-        el.flex().items_center().gap(px(6.)).border_color(p.border).child(div().size(px(8.)).rounded(px(2.)).bg(p.orange)).child(short)
+        el.child(div().flex_none().size(px(8.)).rounded(px(2.)).bg(p.orange))
     } else {
-        el.border_color(p.border).child(short)
-    }
+        el
+    };
+    el.child(div().min_w_0().truncate().child(short(&r.name).to_owned()))
+}
+
+/// 一行的引用标签：前两个照常画，其余折成「+N」，悬停列出折起的名字
+fn badges(row: usize, refs: &[Ref], p: &Palette) -> impl IntoElement {
+    let rest: Vec<String> = refs.iter().skip(MAX_BADGES).map(|r| short(&r.name).to_owned()).collect();
+    let more = (!rest.is_empty()).then(|| {
+        let tip: SharedString = rest.join(", ").into();
+        div()
+            .id(("more-refs", row))
+            .flex_none()
+            .h(px(20.))
+            .px(px(6.))
+            .rounded(R_SM)
+            .text_size(FS_SM)
+            .text_color(p.muted)
+            .bg(p.raised)
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            .child(format!("+{}", rest.len()))
+    });
+    div().flex().flex_shrink(1.).min_w_0().max_w(gpui::relative(0.5)).items_center().gap(px(6.)).mr(px(8.)).children(refs.iter().take(MAX_BADGES).map(|r| badge(r, p))).children(more)
 }
 
 impl Render for Graph {
@@ -219,8 +243,10 @@ impl Render for Graph {
         let t = t(cx);
         let l = layout(cx);
         let vw = f32::from(window.viewport_size().width);
-        let author_w = px(l.author.min(vw * 0.18));
-        let date_w = px(l.date.min(vw * 0.13));
+        // 作者列、日期列的上限随窗口宽度变，同一个数交给分隔条，拖动不会出现死区
+        let (author_max, date_max) = (360f32.min(vw * 0.18).max(80.), 220f32.min(vw * 0.13).max(96.));
+        let author_w = px(l.author.min(author_max).max(80.));
+        let date_w = px(l.date.min(date_max).max(96.));
         let graph_w = px(PAD * 2. + self.lanes.get() as f32 * LANE_W);
         let focus_author = self.focus_author.clone();
 
@@ -244,9 +270,9 @@ impl Render for Graph {
                     cx.notify();
                 }))))
             }))
-            .child(div().relative().w(author_w).flex_none().child(div().absolute().left(px(-6.)).top_0().bottom_0().child(layout::splitter("split-author", Key::Author, true, 80., 360., true, cx))).child(t.col_author))
-            .child(div().relative().w(date_w).flex_none().child(div().absolute().left(px(-6.)).top_0().bottom_0().child(layout::splitter("split-date", Key::Date, true, 96., 220., true, cx))).child(t.col_date))
-            .child(div().w(px(72.)).flex_none().child(t.col_commit));
+            .child(div().relative().w(author_w).flex_none().child(div().absolute().left(px(-6.)).top_0().bottom_0().child(layout::splitter("split-author", Key::Author, true, 80., author_max, true, cx))).child(t.col_author))
+            .child(div().relative().w(date_w).flex_none().flex().justify_end().child(div().absolute().left(px(-6.)).top_0().bottom_0().child(layout::splitter("split-date", Key::Date, true, 96., date_max, true, cx))).child(t.col_date))
+            .child(div().w(px(72.)).flex_none().flex().justify_end().child(t.col_commit));
 
         let lanes = self.lanes.clone();
         let visible = self.visible.clone();
@@ -286,7 +312,7 @@ impl Render for Graph {
                         .pl(graph_w)
                         .pr(px(24.))
                         .hover(|s| s.bg(p.hover))
-                        .when(selected, |s| s.bg(p.selection).shadow(select_bar(&p)))
+                        .when(selected, |s| s.bg(p.selection).relative().child(crate::ui::rail(&p)))
                         .on_click(cx.listener(move |this, _, window, cx| this.select(r, window, cx)));
                     let Some(row) = row else { return el };
                     let id = row.id.clone();
@@ -299,7 +325,7 @@ impl Render for Graph {
                     let pc = p.clone();
                     el = el.child(canvas(|_, _, _| {}, move |b, _, window, _| paint_lanes(&lanes_row, head, selected, dim, max_lanes, &pc, b.origin, window)).absolute().left_0().top_0().w(graph_w).h(ROW));
                     let opacity = if dim { 0.3 } else { 1. };
-                    let badges = this.badges.get(&row.id);
+                    let refs = this.badges.get(&row.id);
                     let key = author_key(&row.author, &row.author_email);
                     let style = author::style(cx, &key);
                     let color = author::author_color(&row.author, cx);
@@ -312,8 +338,8 @@ impl Render for Graph {
                             .min_w_0()
                             .items_center()
                             .opacity(opacity)
-                            .when_some(badges, |s, refs| s.child(div().flex().flex_shrink(1.).max_w(gpui::relative(0.5)).overflow_hidden().children(refs.iter().map(|r| badge(r, &p)))))
-                            .child(div().flex_1().min_w_0().truncate().font_family(PROSE).child(row.subject.clone())),
+                            .when_some(refs, |s, refs| s.child(badges(r, refs, &p)))
+                            .child(div().flex_1().min_w_0().truncate().child(row.subject.clone())),
                     )
                     .child(
                         div().w(author_w).flex_none().min_w_0().flex().opacity(opacity).child(
@@ -352,8 +378,9 @@ impl Render for Graph {
                                 .child(row.author.clone()),
                         ),
                     )
-                    .child(div().w(date_w).flex_none().truncate().text_size(FS_SM).text_color(p.muted).opacity(opacity).child(fmt_time(cx, row.time)))
-                    .child(div().w(px(72.)).flex_none().text_size(FS_SM).text_color(p.muted).font_family(MONO).opacity(opacity).child(row.id[..7.min(row.id.len())].to_owned()))
+                    // 时间和提交号右对齐，数字对得齐
+                    .child(div().w(date_w).flex_none().flex().justify_end().text_size(FS_SM).text_color(p.muted).opacity(opacity).child(div().min_w_0().truncate().child(fmt_time(cx, row.time))))
+                    .child(div().w(px(72.)).flex_none().flex().justify_end().text_size(FS_SM).text_color(p.muted).opacity(opacity).child(row.id[..7.min(row.id.len())].to_owned()))
                 })
                 .collect::<Vec<_>>()
         });

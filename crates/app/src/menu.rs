@@ -6,6 +6,7 @@ use crate::theme::{palette, FS_SM, R_MD, R_SM};
 use crate::ui::label;
 use gpui::prelude::*;
 use gpui::{anchored, deferred, div, px, Animation, AnimationExt, App, Context, FocusHandle, KeyDownEvent, Pixels, Point, Window};
+use gpui_component::scroll::ScrollableElement;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -96,14 +97,14 @@ impl Render for Menu {
         }
         let p = palette(cx).clone();
         let t = t(cx);
-        let mut list = div()
+        let list = div()
             .id(("menu", self.serial))
             .track_focus(&self.focus)
             .min_w(px(264.))
             .max_w(px(420.))
             .max_h(px(600.))
-            .overflow_y_scroll()
-            .p(px(4.))
+            .flex()
+            .flex_col()
             .border_1()
             .border_color(p.border)
             .rounded(R_MD)
@@ -118,8 +119,10 @@ impl Render for Menu {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
             // 挡住下层：否则点菜单项时下面的行和按钮也会收到点击
             .occlude();
+        // 菜单项在框里滚动：右边多留的空隙给滚动条
+        let mut rows = div().p(px(4.)).pr(px(10.)).overflow_y_scrollbar().id(("menu-rows", self.serial));
         if let Some((title, _)) = self.parents.last() {
-            list = list
+            rows = rows
                 .child(
                     div()
                         .id("menu-back")
@@ -147,8 +150,8 @@ impl Render for Menu {
                 .child(div().my(px(4.)).h(px(1.)).bg(p.border));
         }
         for (i, item) in self.items.iter().enumerate() {
-            list = match item {
-                Item::Sep => list.child(div().my(px(4.)).h(px(1.)).bg(p.border)),
+            rows = match item {
+                Item::Sep => rows.child(div().my(px(4.)).h(px(1.)).bg(p.border)),
                 Item::Entry { label: text, hint, items, danger, disabled, .. } => {
                     let (fg, hover_bg, hover_fg) = if *danger { (p.red, p.red, p.on_danger) } else { (p.text, p.raised, p.text) };
                     let mut row = div()
@@ -171,11 +174,11 @@ impl Render for Menu {
                     } else {
                         row = row.group("menu-row").cursor_pointer().hover(move |s| s.bg(hover_bg).text_color(hover_fg)).on_click(cx.listener(move |this, _, window, cx| this.pick(i, window, cx)));
                     }
-                    list.child(row)
+                    rows.child(row)
                 }
             };
         }
-        let list = list.with_animation(("menu-pop", self.serial), Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()), |el, d| el.opacity(d));
+        let list = list.child(rows).with_animation(("menu-pop", self.serial), Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()), |el, d| el.opacity(d));
         deferred(anchored().position(self.at).snap_to_window_with_margin(px(4.)).child(list)).with_priority(2).into_any_element()
     }
 }

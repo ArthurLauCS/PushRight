@@ -12,9 +12,9 @@ use crate::icons::Icon;
 use crate::layout::{self, layout, Key};
 use crate::repo_view::{Kind as RefKind, RepoView};
 use crate::store;
-use crate::theme::{alpha, palette, Palette, DISPLAY, FS_LG, FS_MD, FS_SM, LH_BODY, MONO, PROSE, R_MD};
+use crate::theme::{alpha, palette, Palette, FS_LG, FS_MD, FS_SM, HEAD_H, LH_BODY, R_MD};
 use crate::time::fmt_time;
-use crate::ui::btn;
+use crate::ui::{btn, pane, pane_head};
 use engine::forge::{self, Anchor, Commit, Forge, Kind, Member, NewRequest, Request, Spot, Status};
 use engine::ops::Op;
 use gpui::prelude::*;
@@ -61,6 +61,11 @@ pub struct Requests {
 }
 
 const ROW_H: f32 = 60.;
+
+/// 左边列表栏最宽多少：渲染和分隔条用同一个上限，拖动没有死区
+fn list_max(cx: &App) -> f32 {
+    720f32.min(layout::area(cx).w * 0.5)
+}
 
 /// 列表和详情里的状态：打开的草稿单独算
 fn state(r: &Request) -> &str {
@@ -578,7 +583,8 @@ impl Requests {
             .gap(px(2.))
             .w_full()
             .h(px(ROW_H))
-            .px(px(12.))
+            .pl(px(12.))
+            .pr(px(16.))
             .border_b_1()
             .border_color(p.border)
             .when(on, |s| s.bg(p.selection))
@@ -591,7 +597,7 @@ impl Requests {
                     .gap(px(8.))
                     .child(dot(state_color(state(r), &p)))
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(r.title.clone()))
-                    .child(div().flex_none().font_family(MONO).text_size(FS_SM).text_color(p.muted).child(format!("#{}", r.number))),
+                    .child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(format!("#{}", r.number))),
             )
             .child(
                 div()
@@ -600,7 +606,7 @@ impl Requests {
                     .pl(px(16.))
                     .text_size(FS_SM)
                     .text_color(p.muted)
-                    .child(div().min_w_0().truncate().font_family(MONO).child(format!("{} → {}", r.source, r.target)))
+                    .child(div().min_w_0().truncate().child(format!("{} → {}", r.source, r.target)))
                     .child(div().flex_1())
                     .child(div().flex_none().child(format!("{} · {updated}", r.author))),
             )
@@ -611,7 +617,8 @@ impl Requests {
         let p = palette(cx).clone();
         let t = t(cx);
         let busy = self.busy;
-        let mut bar = div().flex().flex_wrap().items_center().gap(px(4.)).px(px(8.)).py(px(8.)).border_b_1().border_color(p.border);
+        // 列表栏的标题行：窄到放不下时按钮折行，高度随之增加
+        let mut bar = pane_head(&p).h_auto().min_h(HEAD_H).flex_wrap().gap(px(4.)).py(px(4.));
         for (i, (filter, text)) in [(Filter::Open, t.requests.open), (Filter::Mine, t.requests.mine), (Filter::Review, t.requests.review), (Filter::All, t.requests.all)].into_iter().enumerate() {
             bar = bar.child(btn(("request-filter", i)).small().text(text).on(self.filter == filter).on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx))));
         }
@@ -637,7 +644,7 @@ impl Requests {
             _ => true,
         }).collect());
         let body = if shown.is_empty() {
-            div().flex_1().p(px(24.)).text_color(p.muted).font_family(PROSE).child(if busy { t.requests.connecting } else { t.requests.empty }).into_any_element()
+            div().flex_1().p(px(24.)).text_color(p.muted).child(if busy { t.requests.connecting } else { t.requests.empty }).into_any_element()
         } else {
             let list = uniform_list(
                 "requests",
@@ -653,14 +660,15 @@ impl Requests {
             .size_full();
             div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll).into_any_element()
         };
-        div().flex().flex_col().flex_none().w(px(layout(cx).requests)).max_w(gpui::relative(0.5)).min_h_0().child(bar).child(body).into_any_element()
+        let width = layout(cx).requests.min(list_max(cx)).max(280.);
+        pane(&p).w(px(width)).flex_none().child(bar).child(body).into_any_element()
     }
 
     fn render_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx).clone();
         let t = t(cx);
         let Some(r) = self.sel.clone() else {
-            return div().flex_1().p(px(24.)).text_color(p.muted).font_family(PROSE).child(t.requests.pick).into_any_element();
+            return div().flex_1().p(px(24.)).text_color(p.muted).child(t.requests.pick).into_any_element();
         };
         let busy = self.busy;
         let open = r.state == "open";
@@ -701,10 +709,11 @@ impl Requests {
             .px(px(24.))
             .pt(px(16.))
             .pb(px(8.))
+            .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
-            .child(div().flex().items_baseline().gap(px(8.)).child(div().min_w_0().font_family(DISPLAY).text_size(FS_LG).font_weight(FontWeight::SEMIBOLD).child(r.title.clone())).child(div().flex_none().font_family(MONO).text_color(p.muted).child(format!("#{}", r.number))))
-            .child(div().flex().flex_wrap().items_center().gap(px(8.)).text_size(FS_SM).child(chip).child(div().text_color(p.muted).child(r.author.clone())).child(div().font_family(MONO).child(format!("{} → {}", r.source, r.target))))
+            .child(div().flex().items_baseline().gap(px(8.)).child(div().min_w_0().text_size(FS_LG).font_weight(FontWeight::BOLD).child(r.title.clone())).child(div().flex_none().text_color(p.muted).child(format!("#{}", r.number))))
+            .child(div().flex().flex_wrap().items_center().gap(px(8.)).text_size(FS_SM).child(chip).child(div().text_color(p.muted).child(r.author.clone())).child(div().child(format!("{} → {}", r.source, r.target))))
             .child(actions)
             .child(tabs);
         let body = if self.show_files {
@@ -724,9 +733,9 @@ impl Requests {
         let t = t(cx);
         let heading = |text: String| div().mt(px(20.)).mb(px(8.)).text_size(FS_SM).font_weight(FontWeight::BOLD).text_color(p.muted).child(text);
         let description = if r.body.trim().is_empty() {
-            div().text_color(p.muted).font_family(PROSE).child(t.requests.no_description)
+            div().text_color(p.muted).child(t.requests.no_description)
         } else {
-            div().max_w(px(72. * 9.)).font_family(PROSE).line_height(gpui::relative(LH_BODY)).child(r.body.clone())
+            div().max_w(px(72. * 9.)).line_height(gpui::relative(LH_BODY)).child(r.body.clone())
         };
         let mut page = div().id("request-overview").flex_1().min_h_0().px(px(24.)).pb(px(24.)).child(description);
         match &self.status {
@@ -777,8 +786,8 @@ impl Requests {
                     .gap(px(12.))
                     .h(px(24.))
                     .text_size(FS_SM)
-                    .child(div().flex_none().font_family(MONO).text_color(p.muted).child(c.id[..8.min(c.id.len())].to_owned()))
-                    .child(div().flex_1().min_w_0().truncate().font_family(PROSE).child(c.subject.clone()))
+                    .child(div().flex_none().text_color(p.muted).child(c.id[..8.min(c.id.len())].to_owned()))
+                    .child(div().flex_1().min_w_0().truncate().child(c.subject.clone()))
                     .child(div().flex_none().text_color(p.muted).child(c.author.clone())),
             );
         }
@@ -790,17 +799,17 @@ impl Render for Requests {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let t = t(cx);
-        let page = div().flex().flex_1().min_w_0().min_h_0().bg(p.surface).text_size(FS_MD);
+        let page = div().flex().flex_1().min_w_0().min_h_0().text_size(FS_MD);
         let error = (!self.error.is_empty()).then(|| div().px(px(24.)).py(px(8.)).text_color(p.red).child(self.error.clone()));
         // 还没连上：连接中、认不出平台，或者要用户给令牌
-        let notice = |title: &str, hint: String| div().flex().flex_col().gap(px(12.)).m_auto().max_w(px(560.)).child(div().font_family(DISPLAY).text_size(FS_LG).font_weight(FontWeight::SEMIBOLD).child(title.to_owned())).child(div().text_color(p.muted).font_family(PROSE).line_height(gpui::relative(LH_BODY)).child(hint));
+        let notice = |title: &str, hint: String| div().flex().flex_col().gap(px(12.)).m_auto().max_w(px(560.)).child(div().text_size(FS_LG).font_weight(FontWeight::BOLD).child(title.to_owned())).child(div().text_color(p.muted).line_height(gpui::relative(LH_BODY)).child(hint));
         let Some(f) = self.forge.clone() else {
             let body = if self.connecting {
                 notice(t.requests.connecting, String::new())
             } else {
                 notice(t.requests.nav, t.requests.forge_hint.into()).child(div().child(btn("request-retry").text(t.requests.retry).on_click(cx.listener(|this, _, window, cx| this.connect(window, cx)))))
             };
-            return page.flex_col().children(error).child(body).into_any_element();
+            return pane(&p).flex_1().text_size(FS_MD).children(error).child(body).into_any_element();
         };
         if self.token.is_empty() {
             let scope = if f.kind == Kind::GitHub { "repo" } else { "api" };
@@ -811,10 +820,10 @@ impl Render for Requests {
                     .child(btn("token-new").text(t.requests.token_new).on_click(cx.listener(|this, _, _, cx| this.token_page(cx))))
                     .child(btn("token-paste").primary().text(t.requests.token_paste).disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.paste_token(window, cx)))),
             );
-            return page.flex_col().children(error).child(body).into_any_element();
+            return pane(&p).flex_1().text_size(FS_MD).children(error).child(body).into_any_element();
         }
         let list = self.render_list(cx);
         let detail = self.render_detail(cx);
-        page.child(list).child(layout::splitter("split-requests", Key::Requests, true, 280., 720., false, cx)).child(div().flex().flex_col().flex_1().min_w_0().min_h_0().children(error).child(detail)).into_any_element()
+        page.child(list).child(layout::splitter("split-requests", Key::Requests, true, 280., list_max(cx), false, cx)).child(pane(&p).flex_1().children(error).child(detail)).into_any_element()
     }
 }

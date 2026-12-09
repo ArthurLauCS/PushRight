@@ -4,7 +4,7 @@
 use crate::explain::explainer;
 use crate::i18n::{t, Explain};
 use crate::store;
-use crate::theme::{alpha, palette, DISPLAY, FS_MD, FS_SM, FS_XL, LH_BODY, MONO, R_MD};
+use crate::theme::{alpha, palette, FS_MD, FS_SM, FS_XL, LH_BODY, R_MD};
 use crate::ui::{btn, label, Opt};
 use futures::channel::oneshot;
 use gpui::prelude::*;
@@ -13,6 +13,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::radio::Radio;
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{SearchableVec, Select, SelectState};
 use gpui_component::IndexPath;
 use std::collections::HashMap;
@@ -343,7 +344,7 @@ impl Render for Dialog {
         let spec = &open.spec;
         let entity = cx.entity();
         let mut body = div().flex().flex_col().gap(px(16.)).p(px(24.)).pb(px(12.));
-        body = body.child(div().font_family(DISPLAY).text_size(FS_XL).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.3)).child(label(&spec.title, true)));
+        body = body.child(div().text_size(FS_XL).font_weight(FontWeight::BOLD).line_height(relative(1.3)).child(label(&spec.title, true)));
         if let Some(e) = spec.explain {
             body = body.child(explainer(e, cx));
         }
@@ -361,7 +362,7 @@ impl Render for Dialog {
                     let input = Input::new(state).text_size(FS_MD).when(invalid(f, c, cx), |s| s.border_color(p.red));
                     div().flex().flex_col().gap(px(4.)).child(caption()).child(input).into_any_element()
                 }
-                Control::Area(state) => div().flex().flex_col().gap(px(4.)).child(caption()).child(Textarea::new(state).font_family(MONO).when(invalid(f, c, cx), |s| s.border_color(p.red))).into_any_element(),
+                Control::Area(state) => div().flex().flex_col().gap(px(4.)).child(caption()).child(Textarea::new(state).when(invalid(f, c, cx), |s| s.border_color(p.red))).into_any_element(),
                 Control::Check(checked) => Checkbox::new(("dlg-check", i))
                     .checked(*checked)
                     .label(SharedString::from(f.label.clone()))
@@ -451,7 +452,7 @@ impl Render for Dialog {
             .border_color(p.border)
             .rounded(R_MD)
             .shadow(crate::theme::overlay_shadow(&p))
-            .child(div().id("dialog-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(div().id("dialog-body").flex_1().min_h_0().overflow_y_scrollbar().child(body))
             .child(buttons)
             .with_animation(("pop", open.serial), Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()), |el, d| el.opacity(d).mt(px(8. * (1. - d))));
         let _ = window;

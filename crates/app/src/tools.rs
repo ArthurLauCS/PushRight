@@ -7,7 +7,7 @@ use crate::i18n::{error_text, lookup, t};
 use crate::icons::Icon;
 use crate::repo_view::RepoView;
 use crate::revision_picker::RevisionPicker;
-use crate::theme::{palette, DISPLAY, FS_LG, FS_MD, FS_SM, LH_BODY, MONO, PROSE, R_MD};
+use crate::theme::{palette, FS_LG, FS_MD, FS_SM, LH_BODY, R_MD};
 use crate::time::{calendar, Zone};
 use crate::ui::{btn, Opt};
 use engine::ops::{Log, Op, Verdict};
@@ -17,6 +17,7 @@ use gpui::prelude::*;
 use gpui::{div, px, relative, AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Task, WeakEntity, Window};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::{IndexPath, Sizable};
 use std::sync::Arc;
@@ -429,7 +430,7 @@ impl Tools {
             }))))
             .child(btn("compare").primary().text(t.tools.compare).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.run_compare(cx))))
             // 以左边为目标分支，在 AI 审查页看当前分支已提交的改动；右边不是当前分支时审的就不是比较出来的这些文件，停用
-            .child(btn("compare-ai").icon_size(Icon::Sparkle, px(14.)).text(t.ai.open).tip(if on_head { t.ai.open_tip } else { t.ai.open_off_head }).disabled(busy || !on_head).on_click(cx.listener(|this, _, window, cx| {
+            .child(btn("compare-ai").icon_size(Icon::Review, px(14.)).text(t.ai.open).tip(if on_head { t.ai.open_tip } else { t.ai.open_off_head }).disabled(busy || !on_head).on_click(cx.listener(|this, _, window, cx| {
                 let scope = engine::ai::scope::Scope { kind: engine::ai::scope::Kind::Branch, target: this.left.read(cx).value(cx), merge_base: this.common_base };
                 let _ = this.repo.update(cx, |r, cx| r.open_ai(Some(scope), window, cx));
             })));
@@ -476,9 +477,9 @@ impl Tools {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_preview(id.clone(), cx))),
                 );
             for b in &step.branches {
-                row = row.child(div().px(px(8.)).border_1().border_color(p.accent).rounded(crate::theme::R_MD).text_color(p.accent).text_size(FS_SM).child(b.trim_start_matches("refs/heads/").to_owned()));
+                row = row.child(div().px(px(8.)).bg(p.accent_soft).rounded(crate::theme::R_MD).text_color(p.accent).text_size(FS_SM).child(b.trim_start_matches("refs/heads/").to_owned()));
             }
-            let mut card = div().px(px(16.)).py(px(12.)).bg(p.surface).border_1().border_color(p.border).rounded(R_MD).child(row);
+            let mut card = div().px(px(16.)).py(px(12.)).bg(p.surface).rounded(R_MD).child(row);
             if action == "reword" || action == "squash" {
                 card = card.child(div().mt(px(8.)).text_color(p.muted).child(t.tools.rebase_message).child(Textarea::new(&self.steps[i].message)));
             }
@@ -504,13 +505,13 @@ impl Tools {
         let r = &t.repo_tools;
         let busy = self.busy(cx);
         let mut out = Vec::new();
-        let table = || div().bg(p.surface).border_1().border_color(p.border).rounded(R_MD).overflow_hidden();
+        let table = || div().bg(p.surface).rounded(R_MD).overflow_hidden();
         let row = |first: bool| div().flex().items_center().gap(px(12.)).min_h(px(36.)).pl(px(16.)).pr(px(8.)).py(px(4.)).when(!first, |s| s.border_t_1().border_color(p.border)).text_size(FS_SM);
         let none = |text: &str| div().p(px(24.)).text_color(p.muted).child(text.to_owned());
         match self.section {
             Section::Patch => {
                 out.push(prose(r.patch_hint, cx));
-                out.push(div().text_color(p.muted).child(r.patch_text).child(Textarea::new(&self.patch).font_family(MONO).text_size(FS_SM)).into_any_element());
+                out.push(div().text_color(p.muted).child(r.patch_text).child(Textarea::new(&self.patch).text_size(FS_SM)).into_any_element());
                 out.push(Checkbox::new("patch-index").checked(self.index).label(r.patch_index).on_click(cx.listener(|this, v: &bool, _, cx| {
                     this.index = *v;
                     cx.notify();
@@ -587,8 +588,8 @@ impl Tools {
                     let path = format!("{root}/{}", m.path);
                     list = list.child(
                         row(i == 0)
-                            .child(div().font_family(MONO).child(m.path.clone()))
-                            .child(div().font_family(MONO).text_color(p.muted).child(m.id[..12.min(m.id.len())].to_owned()))
+                            .child(div().child(m.path.clone()))
+                            .child(div().text_color(p.muted).child(m.id[..12.min(m.id.len())].to_owned()))
                             .child(div().flex_1().text_color(if m.state != "ok" { p.orange } else { p.muted }).child(lookup(r.submodule_states, m.state).unwrap_or(m.state)))
                             .when(m.state != "missing", |s| s.child(btn(SharedString::from(format!("open-{}", m.path))).small().text(r.submodule_open).on_click(cx.listener(move |this, _, window, cx| {
                                 let path = path.clone();
@@ -604,7 +605,7 @@ impl Tools {
                     Some(stats) if stats.commits > 0 => {
                         let dates = calendar(&stats.times, cx.global::<Zone>());
                         let peak = dates.months.iter().max_by_key(|m| m.count).map(|m| (m.name.clone(), m.count)).unwrap_or_default();
-                        let tile = |value: String, label: &str| div().flex().flex_col().gap(px(4.)).min_w(px(140.)).px(px(16.)).py(px(12.)).bg(p.surface).border_1().border_color(p.border).rounded(R_MD).text_size(FS_SM).text_color(p.muted).child(div().text_size(FS_LG).font_weight(FontWeight::BOLD).text_color(p.text).child(value)).child(label.to_owned());
+                        let tile = |value: String, label: &str| div().flex().flex_col().gap(px(4.)).min_w(px(140.)).px(px(16.)).py(px(12.)).bg(p.surface).rounded(R_MD).text_size(FS_SM).text_color(p.muted).child(div().text_size(FS_LG).font_weight(FontWeight::BOLD).text_color(p.text).child(value)).child(label.to_owned());
                         out.push(
                             div()
                                 .flex()
@@ -659,19 +660,20 @@ impl Tools {
                         for (title, list) in [(r.stats_by_author, &stats.authors), (r.stats_by_file, &stats.files)] {
                             out.push(div().font_weight(FontWeight::BOLD).child(title).into_any_element());
                             let top = list.first().map_or(1, |c| c.count.max(1)) as f32;
-                            let mut t = table().id(SharedString::from(title)).flex_none().max_h(px(420.)).overflow_y_scroll();
+                            let mut t = div().overflow_y_scrollbar().id(SharedString::from(title));
                             for (i, c) in list.iter().enumerate() {
                                 let w = c.count as f32 / top;
                                 t = t.child(
                                     row(i == 0)
+                                        .pr(px(16.))
                                         .relative()
                                         .min_h(px(28.))
                                         .child(div().absolute().left_0().top_0().bottom_0().w(relative(w)).bg(p.selection))
-                                        .child(div().relative().flex_1().min_w_0().truncate().font_family(MONO).child(c.name.clone()))
-                                        .child(div().relative().font_family(MONO).child(crate::i18n::group(c.count as usize))),
+                                        .child(div().relative().flex_1().min_w_0().truncate().child(c.name.clone()))
+                                        .child(div().relative().child(crate::i18n::group(c.count as usize))),
                                 );
                             }
-                            out.push(t.into_any_element());
+                            out.push(table().flex().flex_col().flex_none().max_h(px(420.)).child(t).into_any_element());
                         }
                     }
                     Some(_) => out.push(none(r.stats_none).into_any_element()),
@@ -704,7 +706,7 @@ impl Tools {
                 }
                 for (i, pat) in lfs.patterns.iter().enumerate() {
                     let pattern = pat.clone();
-                    list = list.child(row(i == 0).child(div().flex_1().font_family(MONO).child(pat.clone())).child(btn(SharedString::from(format!("untrack-{pat}"))).small().text(r.lfs_untrack).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.extra(Op::LfsUntrack { pattern: pattern.clone() }, cx).detach()))));
+                    list = list.child(row(i == 0).child(div().flex_1().child(pat.clone())).child(btn(SharedString::from(format!("untrack-{pat}"))).small().text(r.lfs_untrack).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.extra(Op::LfsUntrack { pattern: pattern.clone() }, cx).detach()))));
                 }
                 out.push(list.into_any_element());
                 let pattern_empty = self.pattern.read(cx).value().trim().is_empty();
@@ -762,12 +764,12 @@ impl Tools {
 
 fn prose(text: &str, cx: &App) -> AnyElement {
     let p = palette(cx);
-    div().max_w(px(72. * 8.)).text_color(p.muted).font_family(PROSE).line_height(relative(LH_BODY)).child(text.to_owned()).into_any_element()
+    div().max_w(px(72. * 8.)).text_color(p.muted).line_height(relative(LH_BODY)).child(text.to_owned()).into_any_element()
 }
 
 /// 命令输出：超过 320px 高时在框里滚动
-fn pre(id: &'static str, text: &str, p: &crate::theme::Palette) -> gpui::Stateful<gpui::Div> {
-    div().id(id).overflow_y_scroll().px(px(16.)).py(px(12.)).max_h(px(320.)).bg(p.surface).border_1().border_color(p.border).rounded(R_MD).font_family(MONO).text_size(FS_SM).child(text.to_owned())
+fn pre(id: &'static str, text: &str, p: &crate::theme::Palette) -> gpui::Div {
+    div().flex().flex_col().max_h(px(320.)).bg(p.surface).rounded(R_MD).overflow_hidden().text_size(FS_SM).child(div().overflow_y_scrollbar().id(id).px(px(16.)).py(px(12.)).child(text.to_owned()))
 }
 
 impl Render for Tools {
@@ -787,7 +789,9 @@ impl Render for Tools {
             }
             nav = nav.child(row);
         }
-        let mut page = div().id("toolbox").flex().flex_col().flex_1().min_w_0().min_h_0().overflow_y_scroll().px(px(32.)).py(px(24.)).gap(px(16.)).text_size(FS_MD).child(nav);
+        // 页签在页面顶上不随内容滚动，底下一条线隔开；内容在自己的区域里滚动
+        let head = div().flex_none().px(px(32.)).py(px(16.)).bg(p.surface).border_b_1().border_color(p.border).child(nav);
+        let mut page = div().id("toolbox").flex().flex_col().flex_1().min_h_0().overflow_y_scrollbar().px(px(32.)).py(px(24.)).gap(px(16.));
         if !self.error.is_empty() {
             page = page.child(div().text_color(p.red).child(self.error.clone()));
         }
@@ -797,7 +801,7 @@ impl Render for Tools {
             Section::Remotes => {
                 let mut out = vec![div().flex().child(btn("add-remote").text(t.tools.add_remote).disabled(busy).on_click(cx.listener(|this, _, window, cx| this.remote("add", None, window, cx)))).into_any_element()];
                 for item in self.remotes.clone() {
-                    let dl = |k: &str, v: &str| div().flex().gap(px(16.)).child(div().w(px(80.)).flex_none().text_color(p.muted).child(k.to_owned())).child(div().flex_1().min_w_0().font_family(MONO).child(v.to_owned()));
+                    let dl = |k: &str, v: &str| div().flex().gap(px(16.)).child(div().w(px(80.)).flex_none().text_color(p.muted).child(k.to_owned())).child(div().flex_1().min_w_0().child(v.to_owned()));
                     let mut actions = div().flex().flex_wrap().gap(px(8.)).mt(px(12.));
                     for (action, text) in [("fetch", t.tools.edit_fetch), ("push", t.tools.edit_push), ("rename", t.tools.rename_remote), ("remove", t.tools.delete_remote)] {
                         let it = item.clone();
@@ -808,10 +812,8 @@ impl Render for Tools {
                             .px(px(16.))
                             .py(px(12.))
                             .bg(p.surface)
-                            .border_1()
-                            .border_color(p.border)
                             .rounded(R_MD)
-                            .child(div().mb(px(8.)).font_family(DISPLAY).text_size(FS_LG).font_weight(FontWeight::SEMIBOLD).child(item.name.clone()))
+                            .child(div().mb(px(8.)).text_size(FS_LG).font_weight(FontWeight::BOLD).child(item.name.clone()))
                             .child(div().flex().flex_col().gap(px(4.)).text_size(FS_SM).child(dl(t.tools.fetch_url, &item.fetch)).child(dl(t.tools.push_url, &item.push)))
                             .child(actions)
                             .into_any_element(),
@@ -822,9 +824,9 @@ impl Render for Tools {
             Section::Reflog => {
                 let mut out = vec![div().flex().child(btn("reflog-refresh").text(t.tools.refresh).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.load_logs(false, cx)))).into_any_element()];
                 // Reflog 是一张表：行高和提交图一致，不再一条记录一张卡片
-                let mut table = div().bg(p.surface).border_1().border_color(p.border).rounded(R_MD).overflow_hidden();
+                let mut table = div().bg(p.surface).rounded(R_MD).overflow_hidden();
                 if self.logs.is_empty() {
-                    table = table.child(div().p(px(24.)).text_color(p.muted).font_family(PROSE).child(t.tools.no_reflog));
+                    table = table.child(div().p(px(24.)).text_color(p.muted).child(t.tools.no_reflog));
                 }
                 for (i, entry) in self.logs.clone().into_iter().enumerate() {
                     let e = entry.clone();
@@ -841,8 +843,8 @@ impl Render for Tools {
                             .when(i > 0, |s| s.border_t_1().border_color(p.border))
                             .text_size(FS_SM)
                             .hover(|s| s.bg(p.hover))
-                            .child(div().flex_none().font_family(MONO).text_color(p.muted).child(entry.id[..12.min(entry.id.len())].to_owned()))
-                            .child(div().flex().flex_1().min_w_0().child(div().flex_none().mr(px(12.)).font_family(MONO).text_color(p.accent).child(entry.selector.clone())).child(div().min_w_0().truncate().font_family(PROSE).child(entry.subject.clone())))
+                            .child(div().flex_none().text_color(p.muted).child(entry.id[..12.min(entry.id.len())].to_owned()))
+                            .child(div().flex().flex_1().min_w_0().child(div().flex_none().mr(px(12.)).text_color(p.accent).child(entry.selector.clone())).child(div().min_w_0().truncate().child(entry.subject.clone())))
                             .child(btn(("recover", i)).small().text(t.tools.recover).disabled(busy).on_click(cx.listener(move |this, _, window, cx| this.recover(e.clone(), window, cx)))),
                     );
                 }
@@ -854,6 +856,6 @@ impl Render for Tools {
             }
             _ => self.render_extra(cx),
         };
-        page.children(content)
+        crate::ui::pane(&p).flex_1().text_size(FS_MD).child(head).child(page.children(content))
     }
 }

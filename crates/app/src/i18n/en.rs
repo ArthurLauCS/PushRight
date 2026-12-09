@@ -3,6 +3,16 @@ use super::{types::*, Explain};
 
 pub static MESSAGES: Messages = Messages {
     ai: super::ai::EN,
+    shell: Shell {
+        settings: "Settings",
+        language: "Language",
+        theme: "Theme",
+        light: "Light",
+        dark: "Dark",
+        adjust: "Adjust",
+        show_branches: "Show branch list",
+        hide_branches: "Hide branch list",
+    },
     time_zone: "Time zone",
         system_time_zone: "System time zone",
         time_zone_hint: "Time zone for all repositories, history and blame. Saved for this app; daylight saving time is applied automatically.",
@@ -229,6 +239,8 @@ pub static MESSAGES: Messages = Messages {
         author: "Author",
         committer: "Committer",
         parents: "Parents",
+        show_body: "Show message",
+        hide_body: "Hide message",
         files: |n| format!("Changed files ({n})"),
         history: "All commits",
         changes: "Local changes",

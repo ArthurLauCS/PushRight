@@ -516,6 +516,9 @@ pub struct Messages {
     pub author: &'static str,
     pub committer: &'static str,
     pub parents: &'static str,
+    /// 提交信息条展开 / 收起正文
+    pub show_body: &'static str,
+    pub hide_body: &'static str,
     pub files: fn(usize) -> String,
     pub history: &'static str,
     pub changes: &'static str,
@@ -722,6 +725,20 @@ pub struct Messages {
     pub status: Dict,
     pub vscode: Vscode,
     pub ai: super::ai::Ai,
+    pub shell: Shell,
+}
+
+/// 顶栏设置弹层和左侧分支栏展开 / 收起按钮上的文案
+pub struct Shell {
+    pub settings: &'static str,
+    /// 设置弹层里语言一项的名字：中文界面写「语言/Language」，切到看不懂的语言也找得回来
+    pub language: &'static str,
+    pub theme: &'static str,
+    pub light: &'static str,
+    pub dark: &'static str,
+    pub adjust: &'static str,
+    pub show_branches: &'static str,
+    pub hide_branches: &'static str,
 }
 
 pub struct Explanations {

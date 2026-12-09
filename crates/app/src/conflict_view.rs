@@ -3,12 +3,13 @@
 use crate::diff_view::{code_line_h, code_size};
 use crate::i18n::{error_text, t};
 use crate::icons::Icon;
-use crate::theme::{alpha, palette, FS_MD, FS_SM, MONO, PROSE};
+use crate::theme::{alpha, palette, FS_MD, FS_SM};
 use crate::ui::{btn, label};
 use engine::conflict::{Block, Conflict, Side};
 use gpui::prelude::*;
 use gpui::{div, px, Context, Entity, EventEmitter, FontWeight, ScrollHandle, Subscription, Window};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::scroll::ScrollableElement;
 
 pub enum ConflictEvent {
     /// 每个冲突块选了哪一边，按出现顺序
@@ -154,7 +155,7 @@ impl Render for ConflictView {
             .border_b_1()
             .border_color(p.border)
             .bg(p.surface)
-            .child(div().w_full().text_color(p.orange).font_family(PROSE).text_size(FS_MD).child(hint));
+            .child(div().w_full().text_color(p.orange).text_size(FS_MD).child(hint));
         if !whole && total > 0 {
             header = header
                 .child(div().text_size(FS_SM).text_color(p.muted).whitespace_nowrap().child((t.conflict_chosen)(chosen, total)))
@@ -173,8 +174,9 @@ impl Render for ConflictView {
 
         // 长行折行显示：这里没有横向滚动，不折行就看不到行尾的改动
         let (size, line_h) = (code_size(cx), code_line_h(cx));
-        let pre = |text: &str| div().px(px(16.)).py(px(4.)).font_family(MONO).text_size(size).line_height(line_h).child(text.to_owned());
-        let mut body = div().id("conflict-body").track_scroll(&self.scroll).flex_1().min_h_0().overflow_y_scroll();
+        let pre = |text: &str| div().px(px(16.)).py(px(4.)).text_size(size).line_height(line_h).child(text.to_owned());
+        // 滚动条画在右边的留白里，不压住「使用此」之类的按钮
+        let mut body = div().id("conflict-body").track_scroll(&self.scroll).size_full().overflow_y_scroll().pr(px(14.));
         let mut index = 0;
         for block in &conflict.blocks {
             body = match block {
@@ -195,7 +197,7 @@ impl Render for ConflictView {
                             .px(px(12.))
                             .py(px(4.))
                             .text_size(FS_SM)
-                            .child(div().flex_1().flex().items_baseline().font_weight(FontWeight::SEMIBOLD).child(label(name, true)).child(div().ml(px(8.)).font_family(MONO).font_weight(FontWeight::NORMAL).text_color(p.muted).child(small.to_owned())))
+                            .child(div().flex_1().flex().items_baseline().font_weight(FontWeight::BOLD).child(label(name, true)).child(div().ml(px(8.)).font_weight(FontWeight::NORMAL).text_color(p.muted).child(small.to_owned())))
                     };
                     let shown = |text: &str| if text.is_empty() { t.empty_side.to_owned() } else { text.to_owned() };
                     let pick = |id: &'static str, text: &'static str, on: bool, which: &'static str, cx: &mut Context<Self>| btn((id, i)).small().text(text).on(on).on_click(cx.listener(move |this, _, window, cx| this.choose(i, which, window, cx)));
@@ -215,12 +217,12 @@ impl Render for ConflictView {
                                 .child(pre(&shown(theirs)).when(dropped_theirs, |s| s.line_through())),
                         );
                     if let Some(Choice::Custom(state)) = choice {
-                        section = section.child(side(p.orange, false).child(bar(t.edit_result_label, "")).child(div().mx(px(16.)).mb(px(8.)).child(Textarea::new(state).font_family(MONO).text_size(size))));
+                        section = section.child(side(p.orange, false).child(bar(t.edit_result_label, "")).child(div().mx(px(16.)).mb(px(8.)).child(Textarea::new(state).text_size(size))));
                     }
                     body.child(section)
                 }
             };
         }
-        div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(p.bg).child(header).child(body).into_any_element()
+        div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(p.bg).child(header).child(div().relative().flex_1().min_h_0().child(body).vertical_scrollbar(&self.scroll)).into_any_element()
     }
 }

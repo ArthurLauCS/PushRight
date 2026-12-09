@@ -3,10 +3,11 @@
 use crate::explain::explainer;
 use crate::i18n::{explain, t};
 use crate::store;
-use crate::theme::{palette, DISPLAY, FS_2XL, FS_MD, FS_XL, LH_BODY, PROSE, R_MD};
+use crate::theme::{palette, FS_MD, FS_XL, LH_BODY, R_MD};
 use crate::ui::{btn, label};
 use gpui::prelude::*;
 use gpui::{div, px, relative, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Window};
+use gpui_component::scroll::ScrollableElement;
 
 pub struct Help {
     open: bool,
@@ -39,7 +40,7 @@ impl Render for Help {
         }
         let p = palette(cx).clone();
         let t = t(cx);
-        let mut list = div().id("help-list").flex_1().min_h_0().overflow_y_scroll().px(px(24.)).pb(px(24.));
+        let mut list = div().id("help-list").flex_1().min_h_0().overflow_y_scrollbar().px(px(24.)).pb(px(24.));
         let all = explain(cx).all();
         let n = all.len();
         for (i, e) in all.into_iter().enumerate() {
@@ -47,7 +48,7 @@ impl Render for Help {
                 div()
                     .py(px(24.))
                     .when(i + 1 < n, |s| s.border_b_1().border_color(p.border))
-                    .child(div().mb(px(12.)).text_color(p.accent).font_family(DISPLAY).text_size(FS_XL).font_weight(FontWeight::SEMIBOLD).child(label(e.name, true)))
+                    .child(div().mb(px(12.)).text_color(p.accent).text_size(FS_XL).font_weight(FontWeight::BOLD).child(label(e.name, true)))
                     .child(explainer(e, cx)),
             );
         }
@@ -72,7 +73,7 @@ impl Render for Help {
                     .px(px(24.))
                     .pt(px(24.))
                     .pb(px(8.))
-                    .child(div().flex_1().font_family(DISPLAY).text_size(FS_2XL).font_weight(FontWeight::SEMIBOLD).child(t.help))
+                    .child(div().flex_1().text_size(FS_XL).font_weight(FontWeight::BOLD).child(t.help))
                     .child(btn("help-reset").small().text(if self.reset { t.help_reset_done } else { t.help_reset }).disabled(self.reset).on_click(cx.listener(|this, _, _, cx| {
                         // 让所有勾过「下次不再显示」的说明重新出现
                         cx.global_mut::<store::Store>().remove_prefix("skip:");
@@ -81,7 +82,7 @@ impl Render for Help {
                     })))
                     .child(btn("help-close").small().text(t.close).on_click(cx.listener(|this, _, _, cx| this.close(cx)))),
             )
-            .child(div().flex_none().px(px(24.)).pb(px(16.)).border_b_1().border_color(p.border).text_color(p.muted).font_family(PROSE).text_size(FS_MD).line_height(relative(LH_BODY)).child(t.help_legend))
+            .child(div().flex_none().px(px(24.)).pb(px(16.)).border_b_1().border_color(p.border).text_color(p.muted).text_size(FS_MD).line_height(relative(LH_BODY)).child(t.help_legend))
             .child(list);
         div()
             .id("help-layer")

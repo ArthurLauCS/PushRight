@@ -3,6 +3,16 @@ use super::{types::*, Explain};
 
 pub static MESSAGES: Messages = Messages {
     ai: super::ai::ZH,
+    shell: Shell {
+        settings: "设置",
+        language: "语言/Language",
+        theme: "主题",
+        light: "浅色",
+        dark: "深色",
+        adjust: "调整",
+        show_branches: "展开分支栏",
+        hide_branches: "收起分支栏",
+    },
     time_zone: "时区",
         system_time_zone: "跟随系统时区",
         time_zone_hint: "所有仓库、历史和 Blame 的显示时区。保存在当前应用中，自动适用夏令时。",
@@ -229,6 +239,8 @@ pub static MESSAGES: Messages = Messages {
         author: "作者",
         committer: "提交者",
         parents: "父提交",
+        show_body: "展开正文",
+        hide_body: "收起正文",
         files: |n| format!("改动文件（{n}）"),
         history: "全部提交（git log）",
         changes: "本地更改（git status）",

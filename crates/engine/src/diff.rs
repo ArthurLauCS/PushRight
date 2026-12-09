@@ -36,6 +36,17 @@ pub struct Diff {
     pub clipped: bool,
 }
 
+impl Diff {
+    /// 新增、删除的行数；二进制、太大或被截断的 diff 数不全，没有
+    pub fn counts(&self) -> Option<(u32, u32)> {
+        if self.binary || self.too_large || self.clipped {
+            return None;
+        }
+        let count = |kind: char| self.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == kind).count() as u32;
+        Some((count('+'), count('-')))
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct Hunk {
     /// `@@ -a,b +c,d @@ ...` 整行，按行暂存时用来确认文件没变过

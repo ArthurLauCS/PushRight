@@ -125,12 +125,42 @@ fn unstage_before_first_commit_and_binary() {
 }
 
 #[test]
+fn line_counts_per_side() {
+    let dir = init("line-counts");
+    std::fs::write(dir.join("a.txt"), lines(1, 10)).unwrap();
+    std::fs::write(dir.join("b.txt"), lines(1, 10)).unwrap();
+    git(&dir, 0, &["add", "."]);
+    git(&dir, 1, &["commit", "-q", "-m", "base"]);
+    let repo = Repo::open(&dir).unwrap();
+    let counts = || status::line_counts(&repo, &status::status(&repo).unwrap());
+
+    // 只有未跟踪的文件：直接数文件的行，最后一行没换行也算
+    std::fs::write(dir.join("new.txt"), "x\ny").unwrap();
+    let c = counts();
+    assert!(c.staged.is_empty());
+    assert_eq!(c.unstaged.into_iter().collect::<Vec<_>>(), [("new.txt".to_owned(), (2, 0))]);
+
+    // 暂存一处、工作区再改另一个文件：两侧各数各的
+    std::fs::write(dir.join("a.txt"), lines(1, 10).replace("l3\n", "L3\n")).unwrap();
+    status::stage(&repo, &["a.txt".into()]).unwrap();
+    std::fs::write(dir.join("b.txt"), lines(1, 12)).unwrap();
+    let c = counts();
+    assert_eq!(c.staged.into_iter().collect::<Vec<_>>(), [("a.txt".to_owned(), (1, 1))]);
+    assert_eq!(c.unstaged.get("b.txt"), Some(&(2, 0)));
+    assert_eq!(c.unstaged.get("new.txt"), Some(&(2, 0)));
+    assert!(!c.unstaged.contains_key("a.txt"));
+    // diff 自己数的增删行和列表上的一致
+    assert_eq!(diff::worktree(&repo, "a.txt", true, false).unwrap().counts(), Some((1, 1)));
+}
+
+#[test]
 fn oversized_diffs_are_bounded_and_cannot_apply_stale_lines() {
     let dir = init("large-diff");
     let repo = Repo::open(&dir).unwrap();
     let large = "a line of text\n".repeat(400_000);
     std::fs::write(dir.join("large.txt"), &large).unwrap();
     assert!(diff::worktree(&repo, "large.txt", false, true).unwrap().too_large);
+    assert_eq!(diff::worktree(&repo, "large.txt", false, true).unwrap().counts(), None);
     status::stage(&repo, &["large.txt".into()]).unwrap();
     assert!(diff::worktree(&repo, "large.txt", true, false).unwrap().too_large);
     status::commit(&repo, "large file", false).unwrap();

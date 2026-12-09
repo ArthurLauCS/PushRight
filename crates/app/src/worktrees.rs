@@ -4,12 +4,13 @@
 use crate::i18n::{explain, t};
 use crate::repo_view::RepoView;
 use crate::rules::short;
-use crate::theme::{palette, DISPLAY, FS_2XL, FS_LG, FS_SM, LH_BODY, MONO, PROSE, R_MD, R_SM};
+use crate::theme::{palette, FS_MD, FS_SM, LH_BODY, R_MD, R_SM};
 use crate::time::fmt_time;
-use crate::ui::btn;
+use crate::ui::{btn, pane, pane_head};
 use engine::overview::Group;
 use gpui::prelude::*;
 use gpui::{div, px, relative, Context, FontWeight, SharedString};
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 
 /// 超过这么久（秒）没有提交也没有改文件，最后活动标成橙色
@@ -41,11 +42,9 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
     // 表格最窄的宽度：各列加列间距、行的左右留白和边框；窗口更窄时表格左右滚动
     let table_min = (0..6).map(|i| fixed[i].unwrap_or(mins[i])).sum::<f32>() + 16. * 5. + 32. + 2.;
     let s = |text: &str| div().truncate().child(text.to_owned()).into_any_element();
-    let small = |text: String| div().text_size(FS_SM).text_color(p.muted).truncate().child(text);
+    let small = |text: String| div().min_w_0().text_size(FS_SM).text_color(p.muted).truncate().child(text);
     let mut table = div()
         .min_w(px(table_min))
-        .border_1()
-        .border_color(p.border)
         .rounded(R_MD)
         .bg(p.surface)
         .overflow_hidden()
@@ -72,15 +71,17 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
                     .bg(p.bg)
                     .px(px(16.))
                     .py(px(6.))
-                    .child(div().flex_none().font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).child(folder(&g.path).to_owned()))
-                    .child(small(g.path.clone()).font_family(MONO)),
+                    .child(div().flex_none().font_weight(FontWeight::BOLD).child(folder(&g.path).to_owned()))
+                    .child(small(g.path.clone())),
             );
         }
         for (i, w) in g.worktrees.iter().enumerate() {
             let current = gi == 0 && w.current;
-            let folder_cell = div().child(div().font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).truncate().child(folder(&w.path).to_owned())).child(small(w.path.clone()).font_family(MONO)).into_any_element();
+            let folder_cell = div().child(div().font_weight(FontWeight::BOLD).truncate().child(folder(&w.path).to_owned())).child(small(w.path.clone())).into_any_element();
+            // 列窄时「已合并」「当前」换到分支名下一行，不先把分支名挤成省略号
             let branch = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .child(div().min_w_0().px(px(8.)).py(px(2.)).rounded(R_SM).text_color(p.accent).bg(p.selection).text_size(FS_SM).font_weight(FontWeight::BOLD).truncate().child(w.branch.as_deref().map(short).unwrap_or(t.detached).to_owned()))
@@ -135,7 +136,7 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
                     .min_h(px(56.))
                     .px(px(16.))
                     .py(px(8.))
-                    .when(current, |s| s.bg(p.selection).shadow(crate::theme::select_bar(&p)))
+                    .when(current, |s| s.bg(p.selection).relative().child(crate::ui::rail(&p)))
                     .when(!current, |s| s.hover(|s| s.bg(p.hover)))
                     .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
                         if e.click_count() >= 2 && !current {
@@ -156,29 +157,18 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
         }))
     };
     let cleanable = this.cleanable().len();
-    div()
-        .id("worktrees")
+    let head = pane_head(&p)
+        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(t.worktrees))
+        .child(btn("new-worktree").small().primary().text(t.new_worktree).on_click(cx.listener(|this, _, window, cx| this.add_worktree("HEAD".into(), false, window, cx))));
+    let body = div()
+        .flex()
+        .flex_col()
         .flex_1()
-        .min_w_0()
         .min_h_0()
-        .overflow_y_scroll()
-        .px(px(32.))
-        .py(px(24.))
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(24.))
-                .mb(px(24.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().mb(px(8.)).font_family(DISPLAY).text_size(FS_2XL).font_weight(FontWeight::SEMIBOLD).child(t.worktrees))
-                        .child(div().max_w(gpui::rems(38.)).text_color(p.muted).font_family(PROSE).text_size(FS_LG).line_height(relative(LH_BODY)).child(explain(cx).worktree.what)),
-                )
-                .child(btn("new-worktree").primary().text(t.new_worktree).on_click(cx.listener(|this, _, window, cx| this.add_worktree("HEAD".into(), false, window, cx)))),
-        )
+        .overflow_y_scrollbar()
+        .px(px(24.))
+        .py(px(16.))
+        .child(div().max_w(gpui::rems(38.)).mb(px(16.)).text_color(p.muted).text_size(FS_MD).line_height(relative(LH_BODY)).child(explain(cx).worktree.what))
         .child(
             div()
                 .flex()
@@ -190,6 +180,7 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
                 .child(div().flex_1())
                 .child(btn("clean-worktrees").small().danger().text((t.wt_cleanup)(cleanable)).tip(t.wt_cleanup_tip).disabled(cleanable == 0).on_click(cx.listener(|this, _, window, cx| this.clean_worktrees(window, cx)))),
         )
-        // 窗口窄时表格左右滚动，标题和按钮留在页面里
-        .child(div().id("wt-table").overflow_x_scroll().child(table))
+        // 窗口窄时表格左右滚动，标题和按钮留在页面里；底下留白给横向滚动条
+        .child(div().h_auto().pb(px(14.)).overflow_x_scrollbar().id("wt-table").child(table));
+    pane(&p).flex_1().child(head).child(body)
 }

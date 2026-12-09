@@ -4,10 +4,10 @@ use crate::i18n::t;
 use crate::icons::{icon, Icon};
 use crate::repo_view::{Kind, RepoView, View};
 use crate::rules::{order_branches, short};
-use crate::theme::{palette, Palette, FS_SM, MONO, R_MD, R_SM};
-use crate::ui::{label, name_only};
+use crate::theme::{palette, Palette, FS_SM, R_MD, R_SM};
+use crate::ui::{label, name_only, rail};
 use gpui::prelude::*;
-use gpui::{div, px, uniform_list, AnyElement, ClickEvent, Context, Entity, FontWeight, MouseButton, MouseDownEvent, SharedString, Subscription, UniformListScrollHandle, Window};
+use gpui::{div, px, uniform_list, AnyElement, App, ClickEvent, Context, Entity, FontWeight, MouseButton, MouseDownEvent, SharedString, Subscription, UniformListScrollHandle, Window};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::Sizable;
@@ -51,43 +51,98 @@ enum Row {
 }
 
 const ROW_H: f32 = 26.;
-/// 侧栏左边两列：图标列放入口图标和当前分支的对钩，文字列放入口名、分组标题和条目名。
-/// 入口按钮的外边距 8 加内边距 8 落在图标列；图标 16 宽，再空 8 是文字列
-const ICON_X: f32 = 16.;
-const TEXT_X: f32 = ICON_X + 16. + 8.;
+/// 收起时左边图标轨的宽度
+pub const RAIL_W: f32 = 48.;
+/// 列表行左边两列：图标列放当前分支的对钩，文字列放分组标题和条目名。图标 16 宽，再空 8 是文字列
+const ICON_X: f32 = 8.;
+const TEXT_X: f32 = ICON_X + 16. + 6.;
 
+/// 六个页面入口：图标、名字、角标（数字，是否淡色）
+fn pages(this: &RepoView, cx: &App) -> [(&'static str, Icon, &'static str, View, Option<(usize, bool)>); 6] {
+    let t = t(cx);
+    let changes = this.entries.len();
+    let worktrees = this.worktrees.len();
+    [
+        ("nav-changes", Icon::Changes, t.changes, View::Changes, (changes > 0).then_some((changes, false))),
+        ("nav-ai", Icon::Review, t.ai.nav, View::Ai, None),
+        ("nav-history", Icon::History, t.history, View::History, None),
+        ("nav-worktrees", Icon::Folders, t.worktrees_nav, View::Worktrees, (worktrees > 1).then_some((worktrees, true))),
+        ("nav-requests", Icon::Request, t.requests.nav, View::Requests, None),
+        ("nav-tools", Icon::Tools, t.tools.nav, View::Tools, None),
+    ]
+}
+
+/// 展开的分支栏顶上的页面入口：一行图标加名字，右边是数量
 fn nav_button(id: &'static str, icn: Icon, text: &str, on: bool, pill: Option<(usize, bool)>, p: &Palette) -> gpui::Stateful<gpui::Div> {
-    let fg = p.text;
+    let fg = if on { p.text } else { p.muted };
     div()
         .id(id)
+        .relative()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .h(px(32.))
-        .px(px(8.))
+        .gap(px(9.))
+        .h(px(30.))
+        .px(px(10.))
         .rounded(R_MD)
         .cursor_pointer()
         .text_color(fg)
-        .when(on, |s| s.bg(p.selection).shadow(crate::theme::select_bar(p)).font_weight(FontWeight::BOLD))
-        .when(!on, |s| s.hover(|s| s.bg(p.hover)))
+        .when(on, |s| s.bg(p.selection).font_weight(FontWeight::BOLD).child(rail(p)))
+        .when(!on, |s| s.hover(|s| s.bg(p.hover).text_color(p.text)))
         .child(icon(icn, px(16.), fg))
         .child(div().flex_1().min_w_0().truncate().child(label(text, true)))
-        .when_some(pill, |s, (n, quiet)| {
-            s.child(
-                div()
-                    .min_w(px(20.))
-                    .px(px(4.))
-                    .rounded(px(10.))
-                    .bg(p.raised)
-                    .text_color(if quiet { p.muted } else { p.text })
-                    .text_size(FS_SM)
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(px(20.))
-                    .flex()
-                    .justify_center()
-                    .child(n.to_string()),
-            )
-        })
+        .when_some(pill, |s, (n, quiet)| s.child(div().flex_none().px(px(5.)).rounded(R_SM).bg(p.raised).text_color(if quiet { p.muted } else { p.text }).text_size(FS_SM).font_weight(FontWeight::NORMAL).child(n.to_string())))
+}
+
+/// 收起时的图标轨：六个页面入口一列，当前页铺选中底、左边一条强调色轨；本地更改的数量是强调色角标
+pub fn icon_rail(this: &mut RepoView, cx: &mut Context<RepoView>) -> AnyElement {
+    let p = palette(cx).clone();
+    let view = this.view;
+    let mut col = crate::ui::pane(&p).w(px(RAIL_W)).items_center().gap(px(4.)).py(px(8.));
+    for (id, icn, text, page, badge) in pages(this, cx) {
+        let on = view == page;
+        let fg = if on { p.text } else { p.muted };
+        let tip = name_only(text).to_owned();
+        col = col.child(
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(36.))
+                .h(px(34.))
+                .rounded(R_MD)
+                .cursor_pointer()
+                .when(on, |s| s.bg(p.selection).child(crate::ui::rail(&p)))
+                .when(!on, |s| s.hover(|s| s.bg(p.hover)))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| this.set_view(page, window, cx)))
+                .child(icon(icn, px(18.), fg))
+                .when_some(badge, |s, (n, quiet)| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(1.))
+                            .min_w(px(15.))
+                            .h(px(14.))
+                            .px(px(3.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .bg(if quiet { p.raised } else { p.accent })
+                            .text_color(if quiet { p.muted } else { p.on_accent })
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(px(14.))
+                            .child(if n > 99 { "99+".to_owned() } else { n.to_string() }),
+                    )
+                }),
+        );
+    }
+    col.into_any_element()
 }
 
 /// 行尾的小图标：固定、加入提交图筛选。悬停时出现，已生效的常亮
@@ -114,22 +169,12 @@ pub fn render(this: &mut RepoView, _window: &mut Window, cx: &mut Context<RepoVi
     let t = t(cx);
     let query = this.sidebar.filter.read(cx).value().to_lowercase();
     let view = this.view;
-    let changes = this.entries.len();
-    let worktrees = this.worktrees.len();
+    let mut nav = div().flex().flex_col().gap(px(2.)).p(px(8.)).border_b_1().border_color(p.border);
+    for (id, icn, text, page, pill) in pages(this, cx) {
+        nav = nav.child(nav_button(id, icn, text, view == page, pill, &p).on_click(cx.listener(move |this, _, window, cx| this.set_view(page, window, cx))));
+    }
 
-    let nav = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .p(px(8.))
-        .child(nav_button("nav-changes", Icon::Changes, t.changes, view == View::Changes, (changes > 0).then_some((changes, false)), &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Changes, window, cx))))
-        .child(nav_button("nav-ai", Icon::Sparkle, t.ai.nav, view == View::Ai, None, &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Ai, window, cx))))
-        .child(nav_button("nav-history", Icon::History, t.history, view == View::History, None, &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::History, window, cx))))
-        .child(nav_button("nav-worktrees", Icon::Folders, t.worktrees_nav, view == View::Worktrees, (worktrees > 1).then_some((worktrees, true)), &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Worktrees, window, cx))))
-        .child(nav_button("nav-requests", Icon::Request, t.requests.nav, view == View::Requests, None, &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Requests, window, cx))))
-        .child(nav_button("nav-tools", Icon::Tools, t.tools.nav, view == View::Tools, None, &p).on_click(cx.listener(|this, _, window, cx| this.set_view(View::Tools, window, cx))));
-
-    let search = div().mx(px(8.)).mb(px(8.)).child(Input::new(&this.sidebar.filter).small().prefix(icon(Icon::Search, px(14.), p.muted)).text_size(FS_SM).cleanable(true));
+    let search = div().mx(px(8.)).my(px(8.)).child(Input::new(&this.sidebar.filter).small().prefix(icon(Icon::Search, px(14.), p.muted)).text_size(FS_SM).cleanable(true));
 
     let group = |prefix: &str| -> Vec<RefRow> {
         this.refs
@@ -168,15 +213,15 @@ pub fn render(this: &mut RepoView, _window: &mut Window, cx: &mut Context<RepoVi
             // 当前分支的上游短名显示在它那一行里；在别的工作树里打开着的分支带个标记
             let upstream = this.refs.refs.iter().find(|r| Some(&r.name) == this.refs.head.as_ref()).and_then(|r| r.upstream.as_deref()).map(|u| u.trim_start_matches("refs/remotes/").to_owned());
             let elsewhere: Vec<String> = this.worktrees.iter().filter(|w| !w.current).filter_map(|w| w.branch.clone()).collect();
-            range.map(|ix| render_row(this, &rows[ix], upstream.as_deref(), &elsewhere, cx)).collect::<Vec<_>>()
+            // 每行左右各缩 6px，圆角的悬停和选中底不贴面板边
+            range.map(|ix| div().w_full().px(px(6.)).child(render_row(this, &rows[ix], upstream.as_deref(), &elsewhere, cx)).into_any_element()).collect::<Vec<_>>()
         }),
     )
     .track_scroll(&this.sidebar.scroll)
     .size_full();
     let scroll = div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&this.sidebar.scroll);
 
-    let _ = name_only;
-    div().flex().flex_col().flex_1().min_h_0().bg(p.surface).child(nav).child(search).child(scroll).into_any_element() as AnyElement
+    crate::ui::pane(&p).flex_1().child(nav).child(search).child(scroll).into_any_element() as AnyElement
 }
 
 fn render_row(this: &mut RepoView, row: &Row, upstream: Option<&str>, elsewhere: &[String], cx: &mut Context<RepoView>) -> AnyElement {
@@ -192,7 +237,8 @@ fn render_row(this: &mut RepoView, row: &Row, upstream: Option<&str>, elsewhere:
             .w_full()
             .h(px(ROW_H))
             .pl(px(TEXT_X))
-            .pr(px(12.))
+            .pr(px(10.))
+            .rounded(R_MD)
             .when(on, |s| s.bg(p.selection))
             .when(!on, |s| s.hover(|s| s.bg(p.hover)))
             .when(head, |s| s.font_weight(FontWeight::BOLD))
@@ -207,13 +253,14 @@ fn render_row(this: &mut RepoView, row: &Row, upstream: Option<&str>, elsewhere:
                 .w_full()
                 .h(px(ROW_H))
                 .pl(px(TEXT_X))
-                .pr(px(12.))
+                .pr(px(10.))
                 .pt(px(4.))
                 .text_size(FS_SM)
+                .font_weight(FontWeight::BOLD)
                 .text_color(p.muted)
                 .hover(|s| s.text_color(p.text))
                 .child(title.to_string())
-                .child(div().ml(px(8.)).opacity(0.7).child(count.to_string()))
+                .child(div().ml(px(8.)).font_weight(FontWeight::NORMAL).child(count.to_string()))
                 .when(i == 0, |s| {
                     s.child(div().flex_1()).child(
                         div()
@@ -241,7 +288,7 @@ fn render_row(this: &mut RepoView, row: &Row, upstream: Option<&str>, elsewhere:
             let on = this.sidebar.selected == r.name;
             let row_id: SharedString = format!("ref-{}", r.name).into();
             let mut el = item(row_id.clone(), on, head)
-                .when(head, |s| s.child(div().w(px(16.)).ml(px(ICON_X - TEXT_X)).flex().justify_center().child("✓")))
+                .when(head, |s| s.child(div().w(px(16.)).ml(px(ICON_X - TEXT_X)).flex().justify_center().text_color(p.accent).child("✓")))
                 .child(div().min_w_0().truncate().child(r.label.clone()));
             if head {
                 if let Some(up) = upstream {
@@ -265,7 +312,9 @@ fn render_row(this: &mut RepoView, row: &Row, upstream: Option<&str>, elsewhere:
                     format!("{a} {b}").trim().to_owned()
                 };
                 let tip = if tr.gone { t.gone.to_owned() } else { format!("{} · {}", (t.to_push)(tr.ahead as usize), (t.to_pull)(tr.behind as usize)) };
-                el = el.child(div().id("track").flex_none().font_family(MONO).text_size(FS_SM).text_color(p.muted).font_weight(FontWeight::NORMAL).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)).child(text));
+                // 「上游已删除」是一句话，窄的时候先省略它，分支名留着；↑↓ 数字短，不缩
+                let track = div().id("track").map(|s| if tr.gone { s.flex_shrink(4.).min_w_0().truncate() } else { s.flex_none() });
+                el = el.child(track.text_size(FS_SM).text_color(p.muted).font_weight(FontWeight::NORMAL).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)).child(text));
             }
             el = el.child(div().flex_1());
             if kind != Kind::Tag {
@@ -321,7 +370,7 @@ fn render_row(this: &mut RepoView, row: &Row, upstream: Option<&str>, elsewhere:
             let (head, path, current) = (w.head.clone(), w.path.clone(), w.current);
             item(format!("wt-{}", w.path).into(), false, w.current)
                 .child(div().min_w_0().truncate().child(base))
-                .child(div().flex_none().text_size(FS_SM).text_color(p.muted).font_weight(FontWeight::NORMAL).child(sub))
+                .child(div().min_w_0().flex_shrink(3.).truncate().text_size(FS_SM).text_color(p.muted).font_weight(FontWeight::NORMAL).child(sub))
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     if e.click_count() >= 2 {
                         if !current {

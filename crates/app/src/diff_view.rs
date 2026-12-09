@@ -1,5 +1,5 @@
-//! 一个文件的 diff：上方一条工具栏（上一处 / 下一处、忽略空白、隐藏字符、换行、上下文行数、整个文件、并排），
-//! 下面按区块显示；本地更改里可以按区块、按行暂存或丢弃，PR 里在行号上拖选几行发评论、已有的行评论显示在所在行下面。
+//! 一个文件的 diff：上方一条顶栏，左边状态字母、路径和增删行数，右边工具（上一处 / 下一处、忽略空白、隐藏字符、换行、上下文行数、整个文件、并排），
+//! 下面按区块显示，成对的删除行和新增行标出改动的词；本地更改里可以按区块、按行暂存或丢弃，PR 里在行号上拖选几行发评论、已有的行评论显示在所在行下面。
 //! 带文件列表的 diff 可以进禅模式：只剩文件列表和 diff 铺满窗口。只渲染看得见的行，几千行的 diff 滚动也不卡。
 
 use crate::highlight::{highlight_hunk, Spans, Token};
@@ -7,14 +7,15 @@ use crate::i18n::{error_text, t};
 use crate::icons::{icon, Icon};
 use crate::layout;
 use crate::store;
-use crate::theme::{alpha, palette, Palette, FS_MD, FS_SM, LH_BODY, MONO, PROSE, R_MD, R_SM};
+use crate::theme::{alpha, palette, Palette, FS_MD, FS_SM, HEAD_H, LH_BODY, R_MD};
 use crate::time::fmt_time;
-use crate::ui::{btn, label, sep, Btn};
+use crate::ui::{btn, change_counts, label, sep, status_color, Btn};
 use engine::ai::scope::LineRange;
 use engine::diff::{Diff, Line, Options};
 use engine::forge::{spot, Note, Spot};
 use gpui::prelude::*;
-use gpui::{actions, div, img, list, px, AnyElement, AnyView, AnyWeakView, App, ClipboardItem, Context, Entity, FocusHandle, FontStyle, Global, HighlightStyle, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, ScrollWheelEvent, StyledText, Task, Window};
+use gpui::{actions, div, img, list, px, AnyElement, AnyView, AnyWeakView, App, ClipboardItem, Context, Entity, FocusHandle, FontStyle, FontWeight, Global, HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, ScrollWheelEvent, SharedString, StyledText, Task, Window};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::ActiveTheme;
 use serde::{Deserialize, Serialize};
@@ -41,8 +42,6 @@ pub struct DiffPrefs {
     pub tree: bool,
     /// 本地更改的未暂存栏不列已审阅、审阅后也没再改的文件
     pub hide_reviewed: bool,
-    /// 并排时左栏占的比例，拖中间的分隔条调整
-    pub split_ratio: f32,
     /// 显示整个文件：只在本次运行内有效，免得每打开一个文件都取全文
     #[serde(skip)]
     pub whole: bool,
@@ -50,7 +49,7 @@ pub struct DiffPrefs {
 
 impl Default for DiffPrefs {
     fn default() -> DiffPrefs {
-        DiffPrefs { ignore_ws: false, hidden: false, wrap: false, side_by_side: false, context: 3, tree: true, hide_reviewed: false, split_ratio: 0.5, whole: false }
+        DiffPrefs { ignore_ws: false, hidden: false, wrap: false, side_by_side: false, context: 3, tree: true, hide_reviewed: false, whole: false }
     }
 }
 
@@ -62,7 +61,6 @@ pub fn init(cx: &mut App) {
     if !CONTEXT_STEPS.contains(&p.context) {
         p.context = 3;
     }
-    p.split_ratio = if p.split_ratio.is_finite() { p.split_ratio.clamp(0.2, 0.8) } else { 0.5 };
     cx.set_global(p);
     let size = store::get::<f32>(cx, "codeSize").filter(|s| s.is_finite()).unwrap_or(12.);
     cx.set_global(CodeSize(size.clamp(10., 24.)));
@@ -177,9 +175,101 @@ pub fn split_rows(lines: &[Line]) -> Vec<(Option<usize>, Option<usize>)> {
     rows
 }
 
+/// 两行间按词求最长公共子序列的规模上限（两边中间段的词数相乘），超过了只去掉相同的头尾
+const WORD_CELLS: usize = 4096;
+
+/// 行内改动的词：删除行和新增行按并排 diff 的方式逐行配对，返回每行改动处在原文里的字节范围（下标同 `lines`）。
+/// 没配上对的行、改动超过六成的行（同 delta 的默认门槛）不标
+pub fn word_changes(lines: &[Line]) -> Vec<Vec<std::ops::Range<usize>>> {
+    let mut out = vec![Vec::new(); lines.len()];
+    for (l, r) in split_rows(lines) {
+        let (Some(l), Some(r)) = (l, r) else { continue };
+        if lines[l].kind != '-' || lines[r].kind != '+' {
+            continue;
+        }
+        if let Some((old, new)) = pair_changes(&lines[l].text, &lines[r].text) {
+            out[l] = old;
+            out[r] = new;
+        }
+    }
+    out
+}
+
+/// 按词切开：一串字母数字和下划线、一串空白，其余每个符号单独一段
+fn words(text: &str) -> Vec<std::ops::Range<usize>> {
+    let class = |c: char| if c.is_alphanumeric() || c == '_' { 1 } else if c.is_whitespace() { 2 } else { 0 };
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut last = None;
+    for (i, c) in text.char_indices() {
+        let k = class(c);
+        match out.last_mut() {
+            Some(r) if k != 0 && last == Some(k) => r.end = i + c.len_utf8(),
+            _ => out.push(i..i + c.len_utf8()),
+        }
+        last = Some(k);
+    }
+    out
+}
+
+/// 一对删除行和新增行各自改动的词：去掉相同的头尾词，中间按词求最长公共子序列，不在其中的相邻词并成一段
+fn pair_changes(old: &str, new: &str) -> Option<(Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>)> {
+    let (a, b) = (words(old), words(new));
+    let same = |i: usize, j: usize| old[a[i].clone()] == new[b[j].clone()];
+    let mut head = 0;
+    while head < a.len().min(b.len()) && same(head, head) {
+        head += 1;
+    }
+    let mut tail = 0;
+    while tail < (a.len() - head).min(b.len() - head) && same(a.len() - 1 - tail, b.len() - 1 - tail) {
+        tail += 1;
+    }
+    let (n, m) = (a.len() - head - tail, b.len() - head - tail);
+    let (mut keep_a, mut keep_b) = (vec![false; n], vec![false; m]);
+    if n * m <= WORD_CELLS {
+        // lcs[i][j]：旧行从中间段第 i 个词、新行从第 j 个词往后的最长公共子序列长度
+        let at = |i: usize, j: usize| i * (m + 1) + j;
+        let mut lcs = vec![0u16; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[at(i, j)] = if same(head + i, head + j) { lcs[at(i + 1, j + 1)] + 1 } else { lcs[at(i + 1, j)].max(lcs[at(i, j + 1)]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if same(head + i, head + j) {
+                keep_a[i] = true;
+                keep_b[j] = true;
+                i += 1;
+                j += 1;
+            } else if lcs[at(i + 1, j)] >= lcs[at(i, j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    let changed = |ranges: &[std::ops::Range<usize>], keep: &[bool]| {
+        let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+        for (r, _) in ranges[head..head + keep.len()].iter().zip(keep).filter(|(_, k)| !**k) {
+            match out.last_mut() {
+                Some(last) if last.end == r.start => last.end = r.end,
+                _ => out.push(r.clone()),
+            }
+        }
+        out
+    };
+    let (old_changed, new_changed) = (changed(&a, &keep_a), changed(&b, &keep_b));
+    // 空白不算：缩进相同的两行不该因此算作相似
+    let solid = |s: &str| s.chars().filter(|c| !c.is_whitespace()).map(char::len_utf8).sum::<usize>();
+    let solid_in = |text: &str, ranges: &[std::ops::Range<usize>]| ranges.iter().map(|r| solid(&text[r.clone()])).sum::<usize>();
+    let total = solid(old) + solid(new);
+    let kept = total - solid_in(old, &old_changed) - solid_in(new, &new_changed);
+    (kept * 5 >= total * 2).then_some((old_changed, new_changed))
+}
+
 /// 显示用的文本：制表符展开成空格（按 4 对齐）；开了「隐藏字符」时空格画成点、制表符画成箭头。
-/// 着色范围跟着换算到新文本上
-fn display(text: &str, spans: Option<&Spans>, hidden: bool, p: &Palette) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+/// 着色范围和 `words`（行内改动的词和垫在底下的颜色）跟着换算到新文本上
+fn display(text: &str, spans: Option<&Spans>, words: Option<(&[std::ops::Range<usize>], Hsla)>, hidden: bool, p: &Palette) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
     let mut out = String::with_capacity(text.len());
     let mut map = Vec::with_capacity(text.len() + 1);
     let mut marks = Vec::new();
@@ -240,7 +330,10 @@ fn display(text: &str, spans: Option<&Spans>, hidden: bool, p: &Palette) -> (Str
     let mut merged: Vec<_> = styles.into_iter().filter(|(r, _)| !marks.iter().any(|m| m.start < r.end && r.start < m.end)).collect();
     merged.extend(marks.into_iter().map(|m| (m, mark)));
     merged.sort_by_key(|(r, _)| r.start);
-    (out, merged)
+    let Some((words, bg)) = words else { return (out, merged) };
+    let word = HighlightStyle { background_color: Some(bg), ..Default::default() };
+    let changed = words.iter().map(|r| (map[r.start.min(text.len())]..map[r.end.min(text.len())], word));
+    (out, gpui::combine_highlights(merged, changed).collect())
 }
 
 /// 禅模式：铺满窗口的视图（文件列表 + diff），其余界面都不画；Esc 退出
@@ -349,9 +442,14 @@ pub struct DiffView {
     mode: Mode,
     /// 选中的行：（区块，行）
     selected: HashSet<(usize, usize)>,
-    /// 每个区块各行的着色，后台算好再填
+    /// 每个区块各行的着色和行内改动的词，后台算好再填
     colors: Rc<Vec<Option<Vec<Spans>>>>,
+    words: Rc<Vec<Vec<Vec<std::ops::Range<usize>>>>>,
     color_gen: usize,
+    /// 整个文件增删的行数，顶栏路径后面显示；分页预览、二进制、过大或截断的 diff 没有
+    counts: Option<(u32, u32)>,
+    /// 文件的状态字母（M / A / D / R …），顶栏路径前面显示，在 `set` 之前给
+    pub status: Option<char>,
     items: Rc<Vec<Item>>,
     list: ListState,
     /// 不换行时的横向偏移；并排时两栏一起动
@@ -402,7 +500,10 @@ impl DiffView {
             mode: Mode::Readonly,
             selected: HashSet::new(),
             colors: Rc::new(Vec::new()),
+            words: Rc::new(Vec::new()),
             color_gen: 0,
+            counts: None,
+            status: None,
             items: Rc::new(Vec::new()),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             scroll_x: 0.,
@@ -458,6 +559,7 @@ impl DiffView {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.since = None;
+        self.status = None;
         self.set(None, "", Mode::Readonly, None, None, None, cx);
     }
 
@@ -500,6 +602,8 @@ impl DiffView {
             }
         }
         self.widest = widest;
+        // 分页显示的大 diff 只拿到一页，数不全
+        self.counts = self.diff().filter(|_| self.page.is_none()).and_then(|d| d.counts());
         self.items = Rc::new(items);
         (self.framed, self.lit) = place_frame(&self.items, self.diff().map(|d| &**d), self.frame.as_ref());
         // 没画过的行按一行高估算，滚动条从一开始就按整份 diff 的长度算
@@ -511,14 +615,16 @@ impl DiffView {
         cx.notify();
     }
 
+    /// 后台重算语法着色和行内改动的词
     fn recolor(&mut self, cx: &mut Context<Self>) {
         self.colors = Rc::new(Vec::new());
+        self.words = Rc::new(Vec::new());
         self.color_gen += 1;
         let gen = self.color_gen;
         let Some(d) = self.diff().cloned() else { return };
         let path = self.path.clone();
         self._colors = Some(cx.spawn(async move |this, cx| {
-            let colors = cx
+            let (colors, words): (Vec<_>, Vec<_>) = cx
                 .background_spawn(async move {
                     let mut budget = MAX_LINES;
                     d.hunks
@@ -526,14 +632,15 @@ impl DiffView {
                         .map(|h| {
                             let n = h.lines.len().min(budget);
                             budget -= n;
-                            highlight_hunk(&h.lines[..n], &path)
+                            (highlight_hunk(&h.lines[..n], &path), word_changes(&h.lines[..n]))
                         })
-                        .collect::<Vec<_>>()
+                        .unzip()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.color_gen == gen {
                     this.colors = Rc::new(colors);
+                    this.words = Rc::new(words);
                     cx.notify();
                 }
             });
@@ -684,8 +791,8 @@ impl DiffView {
 
     /// 不换行时最多能往右滚多少
     fn max_scroll(&self, cx: &App) -> f32 {
-        let p = prefs(cx);
-        let view = self.width.get() * if p.side_by_side { p.split_ratio.min(1. - p.split_ratio) } else { 1. };
+        let split = layout::layout(cx).split;
+        let view = self.width.get() * if prefs(cx).side_by_side { split.min(1. - split) } else { 1. };
         (self.widest as f32 * self.char_w + 80. * (self.size / FS_SM) - view).max(0.)
     }
 
@@ -775,22 +882,28 @@ fn code_line(this: &Entity<DiffView>, v: &DiffView, ix: usize, h: usize, i: usiz
     let prefs = prefs(cx);
     let editable = v.editable(cx) && matches!(line.kind, '+' | '-');
     let selected = v.selected.contains(&(h, i));
-    // AI 审查框里点亮的行：行号换强调色，左边一个 ▸，再垫一层更深的强调色
+    // AI 审查框里点亮的行：行号加粗、增删记号换成强调色的 ▸，垫一层选中色并描一圈强调色细边
     let lit = v.lit.contains(&(h, i));
     let (bar, bg) = match line.kind {
-        '+' => (p.diff_added, alpha(p.diff_added, 0.15)),
-        '-' => (p.diff_deleted, alpha(p.diff_deleted, 0.15)),
+        '+' => (p.diff_added, alpha(p.diff_added, p.tint)),
+        '-' => (p.diff_deleted, alpha(p.diff_deleted, p.tint)),
         _ => (alpha(p.bg, 0.), alpha(p.bg, 0.)),
     };
     let spans = v.colors.get(h).and_then(|c| c.as_ref()).and_then(|c| c.get(i));
-    let (text, styles) = display(&line.text, spans, prefs.hidden, p);
+    let words = v.words.get(h).and_then(|w| w.get(i)).filter(|w| !w.is_empty()).map(|w| (w.as_slice(), alpha(bar, p.word_tint)));
+    let (text, styles) = display(&line.text, spans, words, prefs.hidden, p);
     // 行号栏和增删记号栏随代码字号等比放宽
     let k = v.size / FS_SM;
     let no = |n: Option<u32>| {
         let cell = div().flex_none().w(px(48. * k)).pr(px(8.)).flex().justify_end().child(n.map(|n| n.to_string()).unwrap_or_default());
-        if lit { cell.text_color(p.accent).font_weight(gpui::FontWeight::BOLD) } else { cell.text_color(p.muted).opacity(0.6) }
+        if lit { cell.text_color(p.text).font_weight(gpui::FontWeight::BOLD) } else { cell.text_color(p.muted) }
     };
-    let sign_color = if matches!(line.kind, '+' | '-') { p.text } else { p.muted };
+    let (sign, sign_color) = match line.kind {
+        _ if lit => ("▸".to_owned(), p.accent),
+        '+' => ("+".to_owned(), p.green_text),
+        '-' => ("-".to_owned(), p.red_text),
+        kind => (kind.to_string(), p.muted),
+    };
     let wrap = prefs.wrap;
     let shift = if wrap { 0. } else { v.scroll_x };
     let group: gpui::SharedString = format!("line-{h}-{i}-{}", half.map_or(2, |b| b as u8)).into();
@@ -836,14 +949,14 @@ fn code_line(this: &Entity<DiffView>, v: &DiffView, ix: usize, h: usize, i: usiz
         .pl(px(3.))
         .bg(if selected { p.selection } else { bg });
     if lit {
-        row = row.child(div().absolute().inset_0().bg(alpha(p.accent, 0.18))).child(div().absolute().left(px(6.)).top_0().bottom_0().flex().items_center().text_color(p.accent).font_weight(gpui::FontWeight::BOLD).child("▸"));
+        row = row.child(div().absolute().inset_0().bg(p.selection).border_1().border_color(p.accent_border));
     }
     let numbers = match half {
         None => vec![no(line.old_no), no(line.new_no)],
         Some(old) => vec![no(if old { line.old_no } else { line.new_no })],
     };
     // 能评论的行：悬停时行号上出现「+」，在行号上按住拖选几行，松开就评论；在正文上拖仍是选字
-    let mut gutter = div().relative().flex().flex_none().children(numbers);
+    let mut gutter = div().relative().flex().flex_none().border_r_1().border_color(p.border).children(numbers);
     if v.on_comment.is_some() && line.kind != '\\' {
         let t3 = this.clone();
         gutter = gutter
@@ -856,7 +969,7 @@ fn code_line(this: &Entity<DiffView>, v: &DiffView, ix: usize, h: usize, i: usiz
     }
     row = row
         .child(gutter)
-        .child(div().flex_none().w(px(24. * k)).flex().justify_center().text_color(sign_color).when(matches!(line.kind, '+' | '-'), |s| s.font_weight(gpui::FontWeight::SEMIBOLD)).child(line.kind.to_string()))
+        .child(div().flex_none().w(px(24. * k)).flex().justify_center().text_color(sign_color).font_weight(gpui::FontWeight::BOLD).child(sign))
         .child(code)
         // 左边 3px 的竖条：增删色；可选的行悬停时加深，选中时是强调色
         .child(
@@ -913,9 +1026,9 @@ fn render_item(this: &Entity<DiffView>, ix: usize, cx: &App) -> AnyElement {
                 .items_center()
                 .gap(px(8.))
                 .w_full()
-                .h(px(32.))
+                .h(px(30.))
                 .pl(px(12.))
-                .pr(px(8.))
+                .pr(px(16.))
                 .text_color(p.muted)
                 .bg(p.surface)
                 .border_t_1()
@@ -932,7 +1045,7 @@ fn render_item(this: &Entity<DiffView>, ix: usize, cx: &App) -> AnyElement {
                 let this = this.clone();
                 bar = bar.child(named(btn(("apply-hunk", h)).small()).text(text.clone()).tip(text).on_click(move |_, window, cx| this.update(cx, |v, cx| v.apply(h, false, window, cx))));
             }
-            bar.font_family(crate::theme::UI).into_any_element()
+            bar.into_any_element()
         }
         Item::Note(k) => {
             let n = &v.notes[k];
@@ -940,7 +1053,6 @@ fn render_item(this: &Entity<DiffView>, ix: usize, cx: &App) -> AnyElement {
             div()
                 .py(px(4.))
                 .px(px(12.))
-                .font_family(crate::theme::UI)
                 .child(
                     div()
                         .px(px(12.))
@@ -950,13 +1062,13 @@ fn render_item(this: &Entity<DiffView>, ix: usize, cx: &App) -> AnyElement {
                         .border_color(p.border)
                         .bg(p.surface)
                         .child(div().text_color(p.muted).child(format!("{} · {time}", n.author)))
-                        .child(div().font_family(PROSE).text_size(FS_MD).line_height(gpui::relative(LH_BODY)).child(n.body.clone())),
+                        .child(div().text_size(FS_MD).line_height(gpui::relative(LH_BODY)).child(n.body.clone())),
                 )
                 .into_any_element()
         }
         Item::Line(h, i) => code_line(this, v, ix, h, i, None, &p, cx),
         Item::Split(h, l, r) => {
-            let ratio = prefs(cx).split_ratio;
+            let ratio = layout::layout(cx).split;
             let half = |side: Option<usize>, old: bool| match side {
                 Some(i) => code_line(this, v, ix, h, i, Some(old), &p, cx),
                 None => div().size_full().min_h(code_line_h(cx)).bg(p.hover).into_any_element(),
@@ -971,31 +1083,32 @@ fn render_item(this: &Entity<DiffView>, ix: usize, cx: &App) -> AnyElement {
         }
     };
     match (v.framed, &v.frame) {
-        (Some((first, last)), Some(f)) if (first..=last).contains(&ix) => frame_row(row, ix == first, ix == last, &f.label, &p),
+        (Some((first, last)), Some(f)) if (first..=last).contains(&ix) => frame_row(row, ix == first, &f.label, &p),
         _ => row,
     }
 }
 
-/// AI 审查框出的块里的一行：垫一层淡强调色，左右两边画强调色的框（首行加上边、末行加下边），首行右上角放块号标签。
-/// 底色垫在行的下面、框画在行的上面，增删行左边的色条盖不住框
-fn frame_row(row: AnyElement, first: bool, last: bool, label: &str, p: &Palette) -> AnyElement {
-    let edge = div().absolute().inset_0().border_l_4().border_r_2().when(first, |s| s.border_t_2()).when(last, |s| s.border_b_2()).border_color(p.accent);
-    let tag = first.then(|| {
+/// AI 审查框出的块里的一行：垫一层淡强调色，左边一条 3px 强调色竖条；首行上面加一条细标题条写块号、行范围和风险。
+/// 标题条占自己的高度，不盖住代码和右边的滚动条；竖条画在行的上面，增删行左边的色条盖不住它
+fn frame_row(row: AnyElement, first: bool, label: &str, p: &Palette) -> AnyElement {
+    let banner = first.then(|| {
         div()
-            .absolute()
-            .top(px(2.))
-            .right(px(8.))
-            .px(px(6.))
-            .rounded(R_SM)
-            .bg(p.accent)
-            .text_color(p.on_accent)
-            .font_family(crate::theme::UI)
+            .flex()
+            .items_center()
+            .h(px(22.))
+            .pl(px(12.))
+            .pr(px(16.))
+            .bg(p.accent_soft)
+            .border_t_1()
+            .border_color(p.accent_border)
             .text_size(FS_SM)
             .font_weight(gpui::FontWeight::BOLD)
-            .line_height(px(16.))
-            .child(label.to_owned())
+            .text_color(p.accent)
+            .child(div().min_w_0().truncate().child(label.to_owned()))
     });
-    div().relative().w_full().child(div().absolute().inset_0().bg(alpha(p.accent, 0.08))).child(row).child(edge).children(tag).into_any_element()
+    let line = div().relative().w_full().child(div().absolute().inset_0().bg(p.accent_soft)).child(row);
+    let rail = div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(p.accent);
+    div().relative().w_full().children(banner).child(line).child(rail).into_any_element()
 }
 
 impl Render for DiffView {
@@ -1008,35 +1121,51 @@ impl Render for DiffView {
             self.size = size;
             self.list.remeasure();
         }
-        let font = window.text_system().resolve_font(&gpui::font(MONO));
+        let font = window.text_system().resolve_font(&gpui::font(crate::theme::FONT));
         self.char_w = window.text_system().advance(font, size, '0').map_or(7.2, |s| f32::from(s.width));
         let step = CONTEXT_STEPS.iter().position(|&c| c == dp.context).unwrap_or(2);
         let has_hunks = self.diff().is_some_and(|d| !d.hunks.is_empty());
         let tool = |id: &'static str, icn: Icon, tip: String, on: bool| btn(id).small().quiet().icon_size(icn, px(14.)).on(on).tip(tip);
-        // 窄窗口放不下时换行，不往左压到别的栏上
-        let bar = div()
+        // 左边：状态字母、淡色目录 + 加粗文件名（目录先缩）、增删行数，悬停看完整路径
+        let (dir, name) = match self.path.rsplit_once('/') {
+            Some((dir, name)) => (Some(format!("{dir}/")), name.to_owned()),
+            None => (None, self.path.clone()),
+        };
+        let full: SharedString = self.path.clone().into();
+        let crumb = div()
+            .id("diff-path")
             .flex()
-            .flex_wrap()
+            .flex_1()
+            .min_w(px(120.))
+            .items_center()
+            .gap(px(8.))
+            .overflow_hidden()
+            .when(!self.path.is_empty(), |s| s.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)))
+            .children(self.status.map(|s| div().flex_none().font_weight(FontWeight::BOLD).text_color(status_color(s, &p)).child(s.to_string())))
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .children(dir.map(|d| div().min_w_0().flex_shrink(100.).truncate().text_color(p.muted).child(d)))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::BOLD).child(name)),
+            )
+            .children(self.counts.map(|(a, d)| change_counts(a, d, &p)));
+        let since = self.since.clone().map(|(on, toggle)| {
+            let all = toggle.clone();
+            div()
+                .flex()
+                .flex_none()
+                .gap(px(2.))
+                .child(btn("since-review").small().text(t.review.since).on(on).tip(t.review.since_tip).on_click(move |_, _, cx| toggle(true, cx)))
+                .child(btn("all-changes").small().text(t.review.all).on(!on).tip(t.review.all_tip).on_click(move |_, _, cx| all(false, cx)))
+        });
+        // 右边：紧凑的工具按钮；窄到放不下时整组换到第二行，不往左压到别的栏上
+        let tools = div()
+            .flex()
             .flex_none()
             .items_center()
-            .justify_end()
             .gap(px(2.))
-            .px(px(8.))
-            .py(px(4.))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.border)
-            .when_some(self.since.clone(), |bar, (on, toggle)| {
-                let all = toggle.clone();
-                bar.child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .gap(px(2.))
-                        .child(btn("since-review").small().text(t.review.since).on(on).tip(t.review.since_tip).on_click(move |_, _, cx| toggle(true, cx)))
-                        .child(btn("all-changes").small().text(t.review.all).on(!on).tip(t.review.all_tip).on_click(move |_, _, cx| all(false, cx))),
-                )
-            })
             .child(tool("prev", Icon::Up, t.diff_tools.previous.into(), false).disabled(!has_hunks).on_click(cx.listener(|this, _, _, cx| this.jump(false, cx))))
             .child(tool("next", Icon::Down, t.diff_tools.next.into(), false).disabled(!has_hunks).on_click(cx.listener(|this, _, _, cx| this.jump(true, cx))))
             .child(sep(cx))
@@ -1056,13 +1185,29 @@ impl Render for DiffView {
                 this.prefs_changed(cx);
             })));
         let in_zen = zen(cx).is_some();
-        let bar = match self.zen.clone() {
-            Some(view) => bar.child(sep(cx)).child(tool("zen", Icon::Maximize, t.diff_tools.zen.into(), in_zen).on_click(move |_, window, cx| set_zen(if in_zen { None } else { view.upgrade() }, window, cx))),
-            None => bar,
+        let tools = match self.zen.clone() {
+            Some(view) => tools.child(sep(cx)).child(tool("zen", Icon::Maximize, t.diff_tools.zen.into(), in_zen).on_click(move |_, window, cx| set_zen(if in_zen { None } else { view.upgrade() }, window, cx))),
+            None => tools,
         };
+        let bar = div()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .items_center()
+            .gap_x_2()
+            .gap_y_1()
+            .min_h(HEAD_H)
+            .px(px(12.))
+            .py(px(4.))
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.border)
+            .child(crumb)
+            .children(since)
+            .child(tools);
 
-        let note = |text: String| div().p(px(16.)).font_family(PROSE).text_color(p.muted).text_size(FS_MD).child(text);
-        let mut area = div().relative().flex().flex_col().flex_1().min_h_0().bg(p.bg).font_family(MONO).text_size(FS_SM).line_height(px(LINE_H));
+        let note = |text: String| div().p(px(16.)).text_color(p.muted).text_size(FS_MD).child(text);
+        let mut area = div().relative().flex().flex_col().flex_1().min_h_0().bg(p.bg).text_size(FS_SM).line_height(px(LINE_H));
         if !self.error.is_empty() {
             area = area.child(note(self.error.clone()));
         }
@@ -1081,7 +1226,6 @@ impl Render for DiffView {
                     .border_b_1()
                     .border_color(p.border)
                     .text_color(p.muted)
-                    .font_family(crate::theme::UI)
                     .child(btn("page-prev").small().text(t.tools.previous_page).disabled(loading || offset == 0).on_click(cx.listener(move |this, _, _, cx| this.load_page(offset.saturating_sub(1000), cx))))
                     .child(format!("{} · {}", offset + 1, t.tools.readonly_page))
                     .child(btn("page-next").small().text(t.tools.next_page).disabled(loading || next.is_none()).on_click(cx.listener(move |this, _, _, cx| {
@@ -1099,7 +1243,7 @@ impl Render for DiffView {
             Some(d) if d.binary => {
                 area = match &d.images {
                     Some(images) if images.iter().any(Option::is_some) => area.child(
-                        div().flex().gap(px(16.)).p(px(16.)).font_family(crate::theme::UI).children(images.iter().enumerate().map(|(i, src)| {
+                        div().flex().gap(px(16.)).p(px(16.)).children(images.iter().enumerate().map(|(i, src)| {
                             let caption = if i > 0 { t.tools.after } else { t.tools.before };
                             div()
                                 .flex_1()
@@ -1117,13 +1261,13 @@ impl Render for DiffView {
             Some(d) if d.too_large => {
                 area = area.child(note(t.too_large.into()));
                 if paged {
-                    area = area.child(div().flex().justify_center().font_family(crate::theme::UI).child(paged_button(cx)));
+                    area = area.child(div().flex().justify_center().child(paged_button(cx)));
                 }
             }
             Some(d) if d.hunks.is_empty() => area = area.child(note(t.no_diff.into())),
             Some(d) => {
                 if self.mode != Mode::Readonly && self.page.is_none() && partial_blocked(cx) {
-                    area = area.child(div().px(px(12.)).py(px(8.)).text_color(p.orange).font_family(PROSE).text_size(FS_MD).child(t.diff_tools.filtered));
+                    area = area.child(div().px(px(12.)).py(px(8.)).text_color(p.orange).text_size(FS_MD).child(t.diff_tools.filtered));
                 }
                 let this = cx.entity();
                 let width = self.width.clone();
@@ -1171,7 +1315,8 @@ impl Render for DiffView {
                 let max = self.max_scroll(cx);
                 if !dp.wrap && max > 0. {
                     let width = self.width.get();
-                    let view = width * if dp.side_by_side { dp.split_ratio.min(1. - dp.split_ratio) } else { 1. };
+                    let split = layout::layout(cx).split;
+                    let view = width * if dp.side_by_side { split.min(1. - split) } else { 1. };
                     let thumb = (width * view / (view + max)).max(24.);
                     let (from, me) = (self.scroll_x, cx.entity());
                     body = body.pb(px(10.)).child(
@@ -1205,7 +1350,7 @@ impl Render for DiffView {
                     );
                 }
                 if dp.side_by_side {
-                    let ratio = dp.split_ratio;
+                    let ratio = layout::layout(cx).split;
                     let width = self.width.get();
                     body = body.child(
                         div()
@@ -1217,19 +1362,19 @@ impl Render for DiffView {
                             .w(px(6.))
                             .cursor_col_resize()
                             .hover(|s| s.bg(alpha(p.accent, 0.5)))
-                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(t.drag_hint).build(window, cx))
+                            .tooltip(move |window, cx| Tooltip::new(t.drag_hint).build(window, cx))
                             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
                                 cx.stop_propagation();
                                 if e.click_count == 2 {
-                                    return set_pref(cx, |p| p.split_ratio = 0.5);
+                                    cx.global_mut::<layout::Layout>().split = 0.5;
+                                    let l = layout::layout(cx);
+                                    store::set(cx, "layout", l);
+                                    return cx.refresh_windows();
                                 }
-                                // 拖的过程只改内存里的比例，松手才保存（布局保存时一并写入）
-                                let from = prefs(cx).split_ratio;
+                                // 拖的过程只改内存里的比例，不重新取 diff；松手时随布局写盘一次
+                                let from = layout::layout(cx).split;
                                 layout::start(e.position, true, move |delta, cx| {
-                                    let r = (from + delta / width).clamp(0.2, 0.8);
-                                    cx.global_mut::<DiffPrefs>().split_ratio = r;
-                                    let p = prefs(cx).clone();
-                                    store::set(cx, "diffPrefs", p);
+                                    cx.global_mut::<layout::Layout>().split = layout::split_ratio(from + delta / width);
                                 }, cx);
                             }),
                     );
@@ -1237,10 +1382,10 @@ impl Render for DiffView {
                 area = area.child(body);
                 let total: usize = d.hunks.iter().map(|h| h.lines.len()).sum();
                 if total > MAX_LINES {
-                    area = area.child(div().flex().items_center().justify_center().gap(px(12.)).py(px(8.)).text_color(p.muted).font_family(PROSE).child((t.truncated)(MAX_LINES)).when(paged, |s| s.child(paged_button(cx))));
+                    area = area.child(div().flex().items_center().justify_center().gap(px(12.)).py(px(8.)).text_color(p.muted).child((t.truncated)(MAX_LINES)).when(paged, |s| s.child(paged_button(cx))));
                 }
                 if d.clipped {
-                    area = area.child(div().py(px(8.)).flex().justify_center().text_color(p.muted).font_family(PROSE).child(t.tools.clipped_line));
+                    area = area.child(div().py(px(8.)).flex().justify_center().text_color(p.muted).child(t.tools.clipped_line));
                 }
             }
         }
@@ -1309,11 +1454,31 @@ mod tests {
     #[test]
     fn hidden_marks_and_tabs() {
         let p = Palette::dark();
-        let (text, styles) = display("a\tb c", None, true, &p);
+        let (text, styles) = display("a\tb c", None, None, true, &p);
         assert_eq!(text, "a→  b·c");
         assert_eq!(styles.len(), 2);
-        let (plain, _) = display("\tx", None, false, &p);
+        let (plain, _) = display("\tx", None, None, false, &p);
         assert_eq!(plain, "    x");
+    }
+
+    #[test]
+    fn word_changes_mark_only_the_changed_words() {
+        let text = |kind: char, text: &str| Line { kind, text: text.into(), old_no: None, new_no: None };
+        let lines = [text('-', "\tlet x = old_value + 1;"), text('+', "\tlet x = new_value + 2;"), text('-', "fn a() {}"), text('+', "struct Totally { different: u8 }")];
+        let w = word_changes(&lines);
+        assert_eq!(w[0], [9..18, 21..22]);
+        assert_eq!(w[1], [9..18, 21..22]);
+        // 改动超过六成：整行都算改了，不标词
+        assert!(w[2].is_empty() && w[3].is_empty());
+    }
+
+    #[test]
+    fn word_ranges_follow_tab_expansion() {
+        let p = Palette::dark();
+        // 制表符展开成 4 个空格：原文第 1 个字节的 x 在显示文本里是第 4 个
+        let (text, styles) = display("\tx = 1", None, Some((&[1..2], p.red)), false, &p);
+        assert_eq!(text, "    x = 1");
+        assert_eq!(styles.iter().find(|(_, s)| s.background_color.is_some()).map(|(r, _)| r.clone()), Some(4..5));
     }
 
     #[test]

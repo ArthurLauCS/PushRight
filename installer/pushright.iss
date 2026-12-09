@@ -42,9 +42,14 @@ en.RemoveOld=Removing the previous PushRight...
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
+; 旧版打包过、现在不再加载的字体，升级时删掉
+[InstallDelete]
+Type: files; Name: "{app}\fonts\NotoSerifSC-VF.ttf"
+Type: files; Name: "{app}\fonts\LXGWWenKai-Regular.ttf"
+
 [Files]
 Source: "..\target\release\pushright.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\crates\app\assets\fonts\*.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "..\crates\app\assets\fonts\MapleMono-CN-*.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
