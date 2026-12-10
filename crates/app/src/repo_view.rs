@@ -34,7 +34,7 @@ use engine::workflow::{Settings, Tools as ExternalTools};
 use futures::channel::oneshot;
 use futures::future::{FutureExt, Shared};
 use gpui::prelude::*;
-use gpui::{div, px, relative, AnyElement, App, Context, Entity, FontWeight, Pixels, Point, SharedString, Subscription, Task, WeakEntity, Window};
+use gpui::{div, px, relative, AnyElement, App, Context, Entity, FontWeight, Hsla, Pixels, Point, SharedString, Subscription, Task, WeakEntity, Window};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -1031,31 +1031,33 @@ impl RepoView {
     fn repository_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let fresh = cx.background_spawn(async move { (engine::refs::list(&session.repo), engine::workflow::read(&session.repo), engine::forge::settings(&session.repo)) }).await;
+            let fresh = cx.background_spawn(async move { (engine::refs::list(&session.repo), engine::workflow::read(&session.repo), engine::forge::settings(&session.repo), engine::workflow::tools(&session.repo)) }).await;
             let Ok(rx) = this.update_in(cx, |this, window, cx| {
                 let forge = fresh.2.clone();
                 match fresh {
-                    (Ok(refs), workflow, _) => {
+                    (Ok(refs), workflow, _, tools) => {
                         this.refs = refs;
                         if let Ok(w) = workflow {
                             this.workflow = w;
                         }
+                        this.external_tools = tools;
                     }
-                    (Err(e), _, _) => {
+                    (Err(e), ..) => {
                         this.error = e;
                         return None;
                     }
                 }
                 let t = t(cx);
+                let groups = &t.settings_groups;
                 Some((this.ask(
-                    Spec::new(format!("{} · {}", t.repository_settings, this.path)).message(t.revert_scope).fields([
-                        Field::checkbox("disabled", t.disable_revert, this.refs.revert_disabled),
-                        Field::text("check", t.check.command).optional().value(this.workflow.check_command.clone()),
+                    Spec::new(t.repository_settings).subtitle(this.path.clone()).fields([
+                        Field::checkbox("disabled", t.disable_revert, this.refs.revert_disabled).section(groups.revert).hint(t.revert_scope),
+                        Field::text("check", t.check.command).optional().value(this.workflow.check_command.clone()).section(groups.commit),
                         Field::checkbox("auto", t.check.auto, this.workflow.check_before_commit),
                         Field::textarea("template", t.commit_template).optional().value(this.workflow.template.clone()),
-                        Field::text("diffTool", t.external_tools.diff_setting).optional().value(this.external_tools.diff.clone()),
+                        Field::text("diffTool", t.external_tools.diff_setting).optional().value(this.external_tools.diff.clone()).section(groups.tools),
                         Field::text("mergeTool", t.external_tools.merge_setting).optional().value(this.external_tools.merge.clone()),
-                        Field::select("forge", t.requests.forge, vec![(String::new(), t.requests.forge_auto.into()), ("github".into(), "GitHub".into()), ("gitlab".into(), "GitLab".into())]).value(forge.0.clone()),
+                        Field::select("forge", t.requests.forge, vec![(String::new(), t.requests.forge_auto.into()), ("github".into(), "GitHub".into()), ("gitlab".into(), "GitLab".into())]).value(forge.0.clone()).section(groups.forge),
                         Field::text("forgeUrl", t.requests.forge_url).optional().value(forge.1.clone()),
                     ]),
                     window,
@@ -2029,6 +2031,7 @@ impl RepoView {
             .flex_shrink(1.)
             .min_w_0()
             .max_w(px(340.))
+            .overflow_hidden()
             .items_center()
             .gap(px(8.))
             .h(px(28.))
@@ -2086,19 +2089,20 @@ impl RepoView {
     fn render_banners(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = palette(cx).clone();
         let t = t(cx);
-        let bar = |color, text: String| div().px(px(16.)).py(px(8.)).text_size(FS_SM).text_color(color).bg(alpha(color, 0.12)).child(text).into_any_element();
+        // 横幅：功能色淡底配对比度够的字，不随下面的页面挤压
+        let bar = |color: Hsla, text_color: Hsla, text: String| div().flex_none().px(px(16.)).py(px(8.)).text_size(FS_SM).text_color(text_color).bg(alpha(color, p.tint)).child(text).into_any_element();
         let mut out = Vec::new();
         if !self.error.is_empty() {
-            out.push(bar(p.red, i18n::error_text(cx, &self.error)));
+            out.push(bar(p.red, p.red_text, i18n::error_text(cx, &self.error)));
         }
         if self.auto_fetch_error {
-            out.push(bar(p.red, t.auto_fetch_failed.into()));
+            out.push(bar(p.red, p.red_text, t.auto_fetch_failed.into()));
         }
         if !self.auto_ff_skipped.is_empty() {
-            out.push(bar(p.red, format!("{}{}", t.auto_ff.skipped, self.auto_ff_skipped.join(" · "))));
+            out.push(bar(p.red, p.red_text, format!("{}{}", t.auto_ff.skipped, self.auto_ff_skipped.join(" · "))));
         }
         if !self.overlap.is_empty() {
-            out.push(bar(p.orange, (t.binary_overlap)(&self.overlap.join("、"))));
+            out.push(bar(p.orange, p.orange_text, (t.binary_overlap)(&self.overlap.join("、"))));
         }
         if let Some(what) = self.refs.in_progress {
             let resolved = self.conflicts().iter().filter(|c| c.1).count();
@@ -2117,16 +2121,19 @@ impl RepoView {
             }
             let busy = self.busy;
             let blocked = what == "revert" && self.refs.revert_disabled;
+            // 按钮只写名字，git 命令在悬停提示里
+            let (go_on, abort) = ((t.continue_operation)(what), (t.abort_operation)(what));
             out.push(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(12.))
                     .px(px(16.))
                     .py(px(8.))
-                    .bg(alpha(p.orange, 0.12))
+                    .bg(alpha(p.orange, p.tint))
                     .text_size(FS_SM)
-                    .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(p.orange).child(lookup(t.in_progress, what).unwrap_or(what)))
+                    .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(p.orange_text).child(lookup(t.in_progress, what).unwrap_or(what)))
                     .child(
                         div()
                             .flex_1()
@@ -2135,8 +2142,8 @@ impl RepoView {
                             .when(!info.is_empty(), |s| s.child(div().truncate().font_weight(FontWeight::BOLD).child(info.join(" · "))))
                             .child(t.in_progress_hint),
                     )
-                    .child(btn("continue").small().primary().text((t.continue_operation)(what)).disabled(busy || blocked).on_click(cx.listener(move |this, _, _, cx| this.exec_detached(Op::Continue { what: in_progress(what) }, cx))))
-                    .child(btn("abort").small().text((t.abort_operation)(what)).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.exec_detached(Op::Abort { what: in_progress(what) }, cx))))
+                    .child(btn("continue").small().primary().text(go_on.clone()).no_cmd().tip(go_on).disabled(busy || blocked).on_click(cx.listener(move |this, _, _, cx| this.exec_detached(Op::Continue { what: in_progress(what) }, cx))))
+                    .child(btn("abort").small().text(abort.clone()).no_cmd().tip(abort).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.exec_detached(Op::Abort { what: in_progress(what) }, cx))))
                     .into_any_element(),
             );
         }
@@ -2212,7 +2219,7 @@ impl RepoView {
     fn render_log(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let t = t(cx);
-        let mut log = div().id("command-log").size_full().overflow_y_scrollbar().pl(px(16.)).pr(px(40.)).py(px(8.)).text_size(FS_SM).line_height(relative(LH_BODY));
+        let mut log = div().size_full().overflow_y_scrollbar().id("command-log").pl(px(16.)).pr(px(40.)).py(px(8.)).text_size(FS_SM).line_height(relative(LH_BODY));
         if self.logs.is_empty() {
             log = log.child(div().text_color(p.muted).child(t.log_empty));
         }

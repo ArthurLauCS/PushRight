@@ -86,6 +86,14 @@ pub struct CompareBranch {
     pub label: fn(&str, &str) -> String,
 }
 
+/// 仓库设置对话框里的分组标题
+pub struct SettingsGroups {
+    pub revert: &'static str,
+    pub commit: &'static str,
+    pub tools: &'static str,
+    pub forge: &'static str,
+}
+
 pub struct Check {
     pub command: &'static str,
     pub auto: &'static str,
@@ -483,6 +491,7 @@ pub struct Messages {
     pub disable_revert: &'static str,
     pub allow_revert: &'static str,
     pub revert_scope: &'static str,
+    pub settings_groups: SettingsGroups,
     pub continue_operation: fn(&str) -> String,
     pub abort_operation: fn(&str) -> String,
     pub discard_lines_confirm: &'static str,

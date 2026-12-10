@@ -14,7 +14,7 @@ use crate::repo_view::{Kind as RefKind, RepoView};
 use crate::store;
 use crate::theme::{alpha, palette, Palette, FS_LG, FS_MD, FS_SM, HEAD_H, LH_BODY, R_MD};
 use crate::time::fmt_time;
-use crate::ui::{btn, pane, pane_head};
+use crate::ui::{btn, pane, pane_head, rail};
 use engine::forge::{self, Anchor, Commit, Forge, Kind, Member, NewRequest, Request, Spot, Status};
 use engine::ops::Op;
 use gpui::prelude::*;
@@ -78,6 +78,17 @@ fn state_color(state: &str, p: &Palette) -> Hsla {
         "merged" => p.accent,
         "closed" | "failure" => p.red,
         "pending" => p.orange,
+        _ => p.muted,
+    }
+}
+
+/// 状态标签上的字：垫在状态色淡底上，用对比度够的那一档
+fn state_text(state: &str, p: &Palette) -> Hsla {
+    match state {
+        "open" | "success" => p.green_text,
+        "merged" => p.accent,
+        "closed" | "failure" => p.red_text,
+        "pending" => p.orange_text,
         _ => p.muted,
     }
 }
@@ -577,6 +588,7 @@ impl Requests {
         let r2 = r.clone();
         div()
             .id(("request", r.number as usize))
+            .relative()
             .flex()
             .flex_col()
             .justify_center()
@@ -587,7 +599,7 @@ impl Requests {
             .pr(px(16.))
             .border_b_1()
             .border_color(p.border)
-            .when(on, |s| s.bg(p.selection))
+            .when(on, |s| s.bg(p.selection).child(rail(&p)))
             .when(!on, |s| s.hover(|s| s.bg(p.hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.select(r2.clone(), cx)))
             .child(
@@ -606,9 +618,10 @@ impl Requests {
                     .pl(px(16.))
                     .text_size(FS_SM)
                     .text_color(p.muted)
+                    // 窄的时候先缩作者和时间，分支名留着
                     .child(div().min_w_0().truncate().child(format!("{} → {}", r.source, r.target)))
                     .child(div().flex_1())
-                    .child(div().flex_none().child(format!("{} · {updated}", r.author))),
+                    .child(div().min_w_0().flex_shrink(4.).truncate().child(format!("{} · {updated}", r.author))),
             )
             .into_any_element()
     }
@@ -674,7 +687,7 @@ impl Requests {
         let open = r.state == "open";
         let st = state(&r).to_owned();
         let color = state_color(&st, &p);
-        let chip = div().px(px(8.)).rounded(R_MD).bg(alpha(color, 0.18)).text_color(color).child(lookup(t.requests.states, &st).unwrap_or(&st).to_owned());
+        let chip = div().px(px(8.)).rounded(R_MD).bg(alpha(color, p.tint)).text_color(state_text(&st, &p)).child(lookup(t.requests.states, &st).unwrap_or(&st).to_owned());
         let (url, link) = (r.url.clone(), r.url.clone());
         let actions = div()
             .flex()
@@ -718,9 +731,9 @@ impl Requests {
             .child(tabs);
         let body = if self.show_files {
             if self.files_error.is_empty() {
-                div().flex().flex_1().min_h_0().child(self.files.clone()).into_any_element()
+                div().flex().flex_1().min_w_0().min_h_0().child(self.files.clone()).into_any_element()
             } else {
-                div().flex_1().p(px(24.)).text_color(p.red).child(self.files_error.clone()).into_any_element()
+                div().flex_1().p(px(24.)).text_color(p.red_text).child(self.files_error.clone()).into_any_element()
             }
         } else {
             self.render_overview(&r, cx)
@@ -737,7 +750,7 @@ impl Requests {
         } else {
             div().max_w(px(72. * 9.)).line_height(gpui::relative(LH_BODY)).child(r.body.clone())
         };
-        let mut page = div().id("request-overview").flex_1().min_h_0().px(px(24.)).pb(px(24.)).child(description);
+        let mut page = div().flex_1().min_w_0().px(px(24.)).pt(px(16.)).pb(px(24.)).child(description);
         match &self.status {
             None => page = page.child(heading(t.requests.checks.into())).child(div().text_color(p.muted).child(t.requests.connecting)),
             Some(s) => {
@@ -767,10 +780,10 @@ impl Requests {
                     page = page.child(div().text_color(p.muted).child(t.requests.no_reviews));
                 }
                 if !s.approved.is_empty() {
-                    page = page.child(div().text_color(p.green).child((t.requests.approved)(&s.approved.join("、"))));
+                    page = page.child(div().text_color(p.green_text).child((t.requests.approved)(&s.approved.join("、"))));
                 }
                 if !s.changes_requested.is_empty() {
-                    page = page.child(div().text_color(p.red).child((t.requests.changes)(&s.changes_requested.join("、"))));
+                    page = page.child(div().text_color(p.red_text).child((t.requests.changes)(&s.changes_requested.join("、"))));
                 }
                 if r.state == "open" && !s.mergeable.is_empty() {
                     page = page.child(heading(t.requests.merge_state.into())).child(div().child(lookup(t.requests.merge_states, &s.mergeable).unwrap_or(&s.mergeable).to_owned()));
@@ -791,7 +804,7 @@ impl Requests {
                     .child(div().flex_none().text_color(p.muted).child(c.author.clone())),
             );
         }
-        page.overflow_y_scrollbar().into_any_element()
+        page.overflow_y_scrollbar().id("request-overview").into_any_element()
     }
 }
 
@@ -800,9 +813,10 @@ impl Render for Requests {
         let p = palette(cx).clone();
         let t = t(cx);
         let page = div().flex().flex_1().min_w_0().min_h_0().text_size(FS_MD);
-        let error = (!self.error.is_empty()).then(|| div().px(px(24.)).py(px(8.)).text_color(p.red).child(self.error.clone()));
+        // 错误横幅不随下面的内容挤压，长了在自己的框里滚动
+        let error = (!self.error.is_empty()).then(|| div().flex_none().h_auto().max_h(px(120.)).overflow_y_scrollbar().id("request-error").px(px(24.)).py(px(8.)).bg(alpha(p.red, p.tint)).text_color(p.red_text).child(self.error.clone()));
         // 还没连上：连接中、认不出平台，或者要用户给令牌
-        let notice = |title: &str, hint: String| div().flex().flex_col().gap(px(12.)).m_auto().max_w(px(560.)).child(div().text_size(FS_LG).font_weight(FontWeight::BOLD).child(title.to_owned())).child(div().text_color(p.muted).line_height(gpui::relative(LH_BODY)).child(hint));
+        let notice = |title: &str, hint: String| div().flex().flex_col().gap(px(12.)).m_auto().max_w(px(560.)).px(px(24.)).child(div().text_size(FS_LG).font_weight(FontWeight::BOLD).child(title.to_owned())).child(div().text_color(p.muted).line_height(gpui::relative(LH_BODY)).child(hint));
         let Some(f) = self.forge.clone() else {
             let body = if self.connecting {
                 notice(t.requests.connecting, String::new())

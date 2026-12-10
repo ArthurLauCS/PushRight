@@ -27,7 +27,7 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
     let t = t(cx);
     // 列：文件夹、分支、改动、同步、最后活动、操作。固定宽度的列，其余按比例分剩下的宽度，不窄于最小宽度
     let widths = [1.3, 1.0, 0.0, 0.0, 1.4, 0.0];
-    let fixed = [None, None, Some(136.), Some(160.), None, Some(168.)];
+    let fixed = [None, None, Some(136.), Some(160.), None, Some(184.)];
     let mins = [160., 120., 0., 0., 160., 0.];
     let cols = |cells: [gpui::AnyElement; 6]| {
         div().flex().items_center().gap(px(16.)).children(cells.into_iter().enumerate().map(move |(i, c)| {
@@ -91,14 +91,14 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
                             .id(SharedString::from(format!("merged-{}", w.path)))
                             .flex_none()
                             .text_size(FS_SM)
-                            .text_color(p.green)
+                            .text_color(p.green_text)
                             .tooltip(move |window, cx| Tooltip::new(t.wt_merged_tip).build(window, cx))
                             .child(t.wt_merged),
                     )
                 })
                 .when(current, |s| s.child(small(t.wt_current.into()).flex_none()))
                 .into_any_element();
-            let changes = div().when(w.changes > 0, |s| s.text_color(p.orange)).child(if w.changes > 0 { (t.wt_dirty)(w.changes) } else { t.wt_clean.into() }).into_any_element();
+            let changes = div().when(w.changes > 0, |s| s.text_color(p.orange_text)).child(if w.changes > 0 { (t.wt_dirty)(w.changes) } else { t.wt_clean.into() }).into_any_element();
             let sync = match w.ahead_behind {
                 None if w.unpushed > 0 => s(&(t.wt_unpushed)(w.unpushed as usize)),
                 None => small(t.wt_no_upstream.into()).into_any_element(),
@@ -111,7 +111,7 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
             let when = div()
                 .id(SharedString::from(format!("active-{}", w.path)))
                 .text_size(FS_SM)
-                .text_color(if stale { p.orange } else { p.muted })
+                .text_color(if stale { p.orange_text } else { p.muted })
                 .truncate()
                 .when(stale, |s| s.tooltip(move |window, cx| Tooltip::new(t.wt_stale_tip).build(window, cx)))
                 .child(if active > 0 { fmt_time(cx, active) } else { String::new() });

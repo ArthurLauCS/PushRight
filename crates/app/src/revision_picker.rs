@@ -4,12 +4,13 @@ use crate::i18n::t;
 use crate::icons::Icon;
 use crate::repo_view::RepoView;
 use crate::rules::revision_options;
-use crate::theme::{palette, FS_SM, R_MD, R_SM};
+use crate::theme::{palette, CONTROL_SM, FS_SM, R_LG, R_SM};
 use crate::ui::btn;
 use gpui::prelude::*;
 use gpui::{anchored, canvas, deferred, div, px, Context, Entity, EventEmitter, KeyDownEvent, SharedString, Subscription, WeakEntity, Window};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::Sizable;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -24,6 +25,8 @@ pub struct RevisionPicker {
     query: String,
     active: Option<usize>,
     width: Rc<Cell<f32>>,
+    /// 小号输入框和按钮（24px 高），放进工具栏时和旁边的小按钮一样高
+    compact: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -51,7 +54,12 @@ impl RevisionPicker {
             }
             cx.notify();
         })];
-        RevisionPicker { input, repo, label, open: false, query: String::new(), active: None, width: Rc::new(Cell::new(240.)), _subs: subs }
+        RevisionPicker { input, repo, label, open: false, query: String::new(), active: None, width: Rc::new(Cell::new(240.)), compact: false, _subs: subs }
+    }
+
+    pub fn compact(mut self) -> RevisionPicker {
+        self.compact = true;
+        self
     }
 
     pub fn value(&self, cx: &gpui::App) -> String {
@@ -132,6 +140,10 @@ impl Render for RevisionPicker {
         let t = t(cx);
         let width = self.width.clone();
         let measure = canvas(move |b, _, _| width.set(f32::from(b.size.width)), |_, _, _, _| {}).absolute().size_full();
+        let compact = self.compact;
+        // 小号：输入框自带的 h() 只管多行，单行用最小高度撑到和小按钮一样高
+        let input = if compact { Input::new(&self.input).small().min_h(CONTROL_SM).text_size(FS_SM) } else { Input::new(&self.input) };
+        let open_btn = if compact { btn("picker-open").small() } else { btn("picker-open") };
         let mut el = div()
             .relative()
             .flex_1()
@@ -144,8 +156,8 @@ impl Render for RevisionPicker {
                     .flex()
                     .gap(px(4.))
                     .child(measure)
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
-                    .child(btn("picker-open").icon_size(Icon::Down, px(14.)).tip(t.tools.select_revision).on_click(cx.listener(|this, _, window, cx| {
+                    .child(div().flex_1().min_w_0().child(input))
+                    .child(open_btn.icon_size(Icon::Down, px(14.)).tip(t.tools.select_revision).on_click(cx.listener(|this, _, window, cx| {
                         if this.open {
                             this.open = false;
                         } else {
@@ -160,23 +172,26 @@ impl Render for RevisionPicker {
             let groups = revision_options(&repo.read(cx).refs, &self.query);
             let names = [("current", t.tools.current_branches), ("common", t.tools.common_branches), ("branches", t.branches), ("remotes", t.remotes), ("tags", t.tags), ("other", t.tools.other_refs)];
             let heading = |text: &str| div().p(px(8.)).text_size(FS_SM).text_color(p.muted).child(text.to_owned());
+            // 至少 260 宽：输入框窄时远程分支名也写得下
             let list = div()
                 .id("picker-list")
                 .w(px(self.width.get()))
+                .min_w(px(260.))
                 .max_h(px(320.))
                 .flex()
                 .flex_col()
+                .overflow_hidden()
                 .bg(p.bg)
                 .border_1()
                 .border_color(p.border)
-                .rounded(R_MD)
+                .rounded(R_LG)
                 .shadow(crate::theme::overlay_shadow(&p))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.open = false;
                     cx.notify();
                 }));
-            // 选项在框里滚动：右边多留的空隙给滚动条
-            let mut rows = div().p(px(4.)).pr(px(10.)).overflow_y_scrollbar().id("picker-rows");
+            // 选项按内容定高，到 320px 上限时在框里滚动；右边多留的空隙给滚动条
+            let mut rows = div().h_auto().p(px(4.)).pr(px(14.)).overflow_y_scrollbar().id("picker-rows");
             if groups.is_empty() {
                 rows = rows.child(heading(t.tools.no_matching_refs));
             }
@@ -190,11 +205,13 @@ impl Render for RevisionPicker {
                     rows = rows.child(
                         div()
                             .id(SharedString::from(format!("pick-{}", o.name)))
+                            .min_w_0()
+                            .truncate()
                             .px(px(12.))
                             .py(px(6.))
                             .rounded(R_SM)
-                            .when(active, |s| s.bg(p.accent).text_color(p.on_accent))
-                            .hover(|s| s.bg(p.accent).text_color(p.on_accent))
+                            .when(active, |s| s.bg(p.selection))
+                            .when(!active, |s| s.hover(|s| s.bg(p.hover)))
                             .cursor_pointer()
                             .tooltip({
                                 let tip: SharedString = o.name.clone().into();

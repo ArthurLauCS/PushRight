@@ -83,6 +83,12 @@ impl I18n {
     }
 }
 
+/// 换界面语言：应用自己的文案和 gpui-component 控件自带的文字（下拉搜索框、空列表提示）一起换
+pub fn set_locale(cx: &mut App, locale: Locale) {
+    cx.set_global(I18n::new(locale));
+    gpui_component::set_locale(locale.code());
+}
+
 pub fn t(cx: &App) -> &'static Messages {
     cx.global::<I18n>().t
 }

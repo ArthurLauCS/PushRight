@@ -17,7 +17,9 @@ use crate::ui::{btn, Opt};
 use crate::store;
 use gpui::prelude::*;
 use gpui::{actions, div, px, AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent, PathPromptOptions, SharedString, Subscription, Window};
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{IndexPath, Sizable};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -95,9 +97,7 @@ impl PushRight {
             }
         });
 
-        let t = t(cx);
-        let mut zone_opts = vec![Opt::new("", t.system_time_zone)];
-        zone_opts.extend(time::zone_names().into_iter().map(|z| Opt::new(z.clone(), z.replace('_', " "))));
+        let zone_opts = zone_options(cx);
         let current = cx.global::<Zone>().name.clone();
         let selected = zone_opts.iter().position(|o| o.value.as_ref() == current).unwrap_or(0);
         // 普通 Vec 的下拉框搜索不过滤，可搜索的列表要用 SearchableVec
@@ -114,11 +114,14 @@ impl PushRight {
                 cx.set_global(zone);
                 cx.refresh_windows();
             }),
-            cx.subscribe(&languages, |_, _, e: &SelectEvent<Vec<Opt>>, cx| {
+            cx.subscribe_in(&languages, window, |this, _, e: &SelectEvent<Vec<Opt>>, window, cx| {
                 let SelectEvent::Confirm(Some(code)) = e else { return };
                 let locale = Locale::from_code(code);
                 store::set(cx, "locale", locale.code());
-                cx.set_global(I18n::new(locale));
+                i18n::set_locale(cx, locale);
+                // 时区的第一项「跟随系统时区」换成新语言，选中的那项不变
+                let zones = SearchableVec::new(zone_options(cx));
+                this.zones.update(cx, |s, cx| s.set_items(zones, window, cx));
                 cx.refresh_windows();
             }),
         ];
@@ -434,8 +437,20 @@ impl PushRight {
         let dark = p.dark;
         let names = store::get::<HashMap<String, String>>(cx, TAB_NAMES).unwrap_or_default();
         // 页签和「+」一起排进这一栏；排不下时页签一起缩窄，「+」始终留在窗口里
+        // 宽度是上一帧量的：变了就再画一帧，首帧和改窗口大小后页签宽度才对
         let width = self.strip_w.clone();
-        let measure = gpui::canvas(move |b, _, _| width.set(f32::from(b.size.width)), |_, _, _, _| {}).absolute().size_full();
+        let measure = gpui::canvas(
+            move |b, window, _| {
+                let w = f32::from(b.size.width);
+                if (width.get() - w).abs() > 0.5 {
+                    width.set(w);
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         let room = (self.strip_w.get() - f32::from(CONTROL_SM)) / self.tabs.len().max(1) as f32 - 2.;
         let tab_min = TAB_MIN.min(room).max(0.);
         let mut list = div().relative().flex().flex_1().min_w_0().h_full().items_end().gap(px(2.)).overflow_hidden().child(measure);
@@ -541,7 +556,11 @@ impl PushRight {
         let t = t(cx);
         let s = &t.shell;
         let dark = p.dark;
-        let row = |label: &'static str, control: AnyElement| div().flex().items_center().justify_between().gap(px(12.)).min_h(px(34.)).child(div().min_w_0().truncate().text_color(p.muted).child(label)).child(control);
+        // 悬停说明挂在左边的名字上：挂在下拉框上会盖住它展开后的搜索框
+        let row = |label: &'static str, tip: Option<&'static str>, control: AnyElement| {
+            let name = div().id(label).min_w_0().truncate().text_color(p.muted).child(label).when_some(tip, |s, tip| s.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)));
+            div().flex().items_center().justify_between().gap(px(12.)).min_h(px(34.)).child(name).child(control)
+        };
         let theme_btn = |id: &'static str, text: &'static str, to_dark: bool| btn(id).small().text(text).on(dark == to_dark).on_click(cx.listener(move |_, _, window, cx| set_theme(to_dark, window, cx)));
         let panel = div()
             .id("settings-panel")
@@ -559,14 +578,12 @@ impl PushRight {
             .rounded(R_LG)
             .shadow(theme::overlay_shadow(&p))
             .child(div().pb(px(6.)).text_size(FS_LG).font_weight(FontWeight::BOLD).child(s.settings))
-            .child(row(s.language, div().w(px(180.)).child(Select::new(&self.languages).small()).into_any_element()))
-            .child(row(
-                t.time_zone,
-                div().id("time-zone").w(px(180.)).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(t.time_zone_hint).build(window, cx)).child(Select::new(&self.zones).small().menu_width(px(260.))).into_any_element(),
-            ))
-            .child(row(s.theme, div().flex().gap(px(4.)).child(theme_btn("theme-light", s.light, false)).child(theme_btn("theme-dark", s.dark, true)).into_any_element()))
+            .child(row(s.language, None, div().w(px(180.)).child(Select::new(&self.languages).small()).into_any_element()))
+            .child(row(t.time_zone, Some(t.time_zone_hint), div().w(px(180.)).child(Select::new(&self.zones).small().menu_width(px(260.))).into_any_element()))
+            .child(row(s.theme, None, div().flex().gap(px(4.)).child(theme_btn("theme-light", s.light, false)).child(theme_btn("theme-dark", s.dark, true)).into_any_element()))
             .child(row(
                 t.diff_colors.title,
+                None,
                 btn("diff-colors").small().text(s.adjust).on_click(cx.listener(|this, _, window, cx| {
                     this.settings_open = false;
                     this.diff_colors(window, cx);
@@ -575,6 +592,7 @@ impl PushRight {
             ))
             .child(row(
                 t.auto_sync_settings,
+                None,
                 btn("auto-sync").small().text(s.adjust).on_click(cx.listener(|this, _, window, cx| {
                     this.settings_open = false;
                     this.auto_sync_settings(window, cx);
@@ -595,8 +613,8 @@ impl PushRight {
         let p = palette(cx).clone();
         let t = t(cx);
         let creating = self.creating;
-        // 打开应用时落在左上：标题、一句提示、操作，下面是最近打开的仓库
-        div()
+        // 打开应用时落在左上：标题、一句提示、操作，下面是最近打开的仓库；窗口矮时整页滚动
+        let page = div()
             .max_w(px(560.))
             .p(px(24.))
             .flex()
@@ -616,7 +634,7 @@ impl PushRight {
                     .child(btn("init").text(t.tools.init_repo).disabled(creating).on_click(cx.listener(|this, _, window, cx| this.create(false, window, cx)))),
             )
             .when(creating, |s| s.child(t.working))
-            .when(!self.error.is_empty(), |s| s.child(div().text_color(p.red).child(i18n::error_text(cx, &self.error))))
+            .when(!self.error.is_empty(), |s| s.child(div().text_color(p.red_text).child(i18n::error_text(cx, &self.error))))
             .when(!self.recent.is_empty(), |s| {
                 s.child(div().mt(px(24.)).mb(px(4.)).text_size(FS_SM).text_color(p.muted).child(t.recent)).children(self.recent.iter().enumerate().map(|(i, path)| {
                     let path = path.clone();
@@ -635,8 +653,16 @@ impl PushRight {
                         .child(path.clone())
                         .on_click(cx.listener(move |this, _, window, cx| this.open_repo(path.clone(), window.window_handle(), cx)))
                 }))
-            })
+            });
+        div().flex_1().overflow_y_scrollbar().id("welcome").child(page)
     }
+}
+
+/// 时区下拉框的选项：第一项「跟随系统时区」按当前语言写，其余是时区名
+fn zone_options(cx: &App) -> Vec<Opt> {
+    let mut opts = vec![Opt::new("", t(cx).system_time_zone)];
+    opts.extend(time::zone_names().into_iter().map(|z| Opt::new(z.clone(), z.replace('_', " "))));
+    opts
 }
 
 /// 差异配色对话框里的预览：按当前选的颜色画一行新增、一行删除
@@ -647,7 +673,7 @@ fn diff_preview(v: &Values, cx: &App) -> gpui::AnyElement {
     let pick = |key: &str, fallback| if v.bool("default") { fallback } else { crate::diff_colors::hex(&v.text(key)).unwrap_or(fallback) };
     let (added, deleted) = (pick("added", base.diff_added), pick("deleted", base.diff_deleted));
     let line = |color: gpui::Hsla, sign: &str, text: &str| {
-        div().flex().h(px(22.)).bg(theme::alpha(color, 0.22)).border_l_3().border_color(color).child(div().w(px(24.)).flex().justify_center().font_weight(FontWeight::BOLD).child(sign.to_owned())).child(text.to_owned())
+        div().flex().items_center().h(px(22.)).bg(theme::alpha(color, 0.22)).border_l_3().border_color(color).child(div().w(px(24.)).flex().justify_center().font_weight(FontWeight::BOLD).child(sign.to_owned())).child(text.to_owned())
     };
     div()
         .flex()
@@ -665,7 +691,7 @@ fn diff_preview(v: &Values, cx: &App) -> gpui::AnyElement {
                 .child(line(deleted, "-", "let color = \"red\";"))
                 .child(line(added, "+", "let color = \"blue\";")),
         )
-        .when(added == deleted, |s| s.child(div().text_size(FS_SM).text_color(p.red).child(t.diff_colors.same)))
+        .when(added == deleted, |s| s.child(div().text_size(FS_SM).text_color(p.red_text).child(t.diff_colors.same)))
         .into_any_element()
 }
 

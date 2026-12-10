@@ -52,6 +52,8 @@ pub struct Graph {
     /// 上一帧看得见的最大泳道号，算图列宽度
     lanes: Rc<Cell<usize>>,
     visible: Rc<Cell<usize>>,
+    /// 提交图上一帧的宽度，泳道列的上限按它算
+    width: Rc<Cell<f32>>,
 }
 
 impl EventEmitter<GraphEvent> for Graph {}
@@ -73,6 +75,7 @@ impl Graph {
             focus: cx.focus_handle(),
             lanes: Rc::new(Cell::new(1)),
             visible: Rc::new(Cell::new(20)),
+            width: Rc::new(Cell::new(0.)),
         }
     }
 
@@ -261,11 +264,12 @@ impl Render for Graph {
             .pr(px(24.))
             .text_size(FS_SM)
             .text_color(p.muted)
+            .whitespace_nowrap()
             .border_b_1()
             .border_color(p.border)
             .child(div().flex().flex_1().min_w_0().items_center().child(t.col_subject).when_some(focus_author.clone(), |s, (_, name)| {
                 let color = author::author_color(&name, cx);
-                s.child(div().ml(px(8.)).child(chip("focus-author", (t.only_author)(&name), color, cx.listener(|this, _, _, cx| {
+                s.child(div().ml(px(8.)).min_w_0().child(chip("focus-author", (t.only_author)(&name), color, cx.listener(|this, _, _, cx| {
                     this.focus_author = None;
                     cx.notify();
                 }))))
@@ -276,14 +280,18 @@ impl Render for Graph {
 
         let lanes = self.lanes.clone();
         let visible = self.visible.clone();
+        let graph_width = self.width.clone();
         let rows = cx.processor(move |this: &mut Graph, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Graph>| {
             for c in (range.start / CHUNK)..=(range.end.saturating_sub(1) / CHUNK) {
                 this.fetch(c, cx);
             }
             visible.set(range.len());
             let p = palette(cx).clone();
-            // 泳道列最多占提交图宽度的 28%，窄窗口下给说明列留地方
-            let width = f32::from(window.viewport_size().width);
+            // 泳道列最多占提交图宽度的 28%，面板窄时给说明列留地方；还没量到宽度的第一帧按窗口宽算
+            let width = match graph_width.get() {
+                w if w > 0. => w,
+                _ => f32::from(window.viewport_size().width),
+            };
             let max_lanes = ((width * 0.28 - PAD * 2.) / LANE_W).floor().clamp(4., LANE_CAP as f32) as usize;
             let widest = range.clone().filter_map(|r| this.row(r)).map(|row| row.through.iter().chain(&row.out).chain(&row.incoming).copied().chain([row.lane]).max().unwrap_or(0)).max().unwrap_or(0);
             let want = (widest as usize + 1).min(max_lanes);
@@ -384,10 +392,25 @@ impl Render for Graph {
                 })
                 .collect::<Vec<_>>()
         });
+        // 量提交图的宽度；变了再画一帧，泳道列上限跟着面板宽度走
+        let width = self.width.clone();
+        let measure = canvas(
+            move |b, window, _| {
+                let w = f32::from(b.size.width);
+                if (width.get() - w).abs() > 0.5 {
+                    width.set(w);
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         let list = div()
             .relative()
             .flex_1()
             .min_h_0()
+            .child(measure)
             .child(uniform_list("graph", self.count, rows).track_scroll(&self.scroll).size_full())
             .vertical_scrollbar(&self.scroll);
         div()
@@ -397,6 +420,7 @@ impl Render for Graph {
             .flex()
             .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .child(head)
             .child(list)

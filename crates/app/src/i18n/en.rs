@@ -138,6 +138,7 @@ pub static MESSAGES: Messages = Messages {
         disable_revert: "Disable revert",
         allow_revert: "Allow revert",
         revert_scope: "Applies to this local repository and its linked worktrees in both PushRight apps. Blocks starting or continuing revert; abort remains available. Does not restrict Git in the terminal or other tools. Reverting merged changes can affect what later merges bring back.",
+        settings_groups: SettingsGroups { revert: "Revert", commit: "Commits", tools: "External tools", forge: "Pull / merge requests" },
         continue_operation: |_what| "Continue".to_owned(),
         abort_operation: |_what| "Abort".to_owned(),
         discard_lines_confirm: "Discard",

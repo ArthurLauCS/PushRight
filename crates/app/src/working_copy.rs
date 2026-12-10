@@ -12,7 +12,7 @@ use crate::icons::{icon, Icon};
 use crate::layout::{self, layout, Key};
 use crate::menu::Item;
 use crate::repo_view::RepoView;
-use crate::theme::{palette, FS_BASE, FS_SM, LH_BODY, R_MD};
+use crate::theme::{palette, FS_BASE, FS_SM, HEAD_H, LH_BODY, R_MD};
 use crate::ui::{btn, label, name_only};
 use engine::groups::Group;
 use engine::status::Entry;
@@ -673,7 +673,8 @@ impl WorkingCopy {
                 cx.notify();
             }))
             .child(icon(if folded { Icon::Right } else { Icon::Down }, px(12.), p.muted))
-            .child(div().flex_none().child(label(title, false)))
+            // 栏窄时标题缩成省略号，右边的按钮不被挤出去
+            .child(div().min_w_0().child(label(title, false)))
             .child(div().flex_none().font_weight(FontWeight::NORMAL).text_color(p.muted).child(count))
             .child(div().flex_1());
         if index == UNSTAGED {
@@ -828,9 +829,11 @@ impl WorkingCopy {
                 .text_size(FS_SM)
                 .child(div().flex_none().font_weight(FontWeight::BOLD).child(if amend { t.committer } else { t.commit_identity }))
                 .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(ident))
-                .child(btn("edit-identity").small().quiet().text(t.edit_identity).disabled(disabled).tip(t.edit_identity).on_click(cx.listener(|this, _, window, cx| {
+                .child(btn("edit-identity").small().quiet().text(t.edit_identity).no_cmd().disabled(disabled).tip(t.edit_identity).on_click(cx.listener(|this, _, window, cx| {
                     let _ = this.repo.update(cx, |r, cx| r.edit_identity(window, cx));
-                }))),
+                })))
+                // 最近的提交信息：放在提交框右上角的正上方，不压在输入的文字和滚动条上
+                .child(btn("recent-messages").small().quiet().icon_size(Icon::History, px(14.)).tip(t.recent_messages).on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| this.recent(ev.position(), window, cx)))),
         );
         if amend {
             col = col.child(div().flex_none().text_size(FS_SM).text_color(p.muted).child(t.amend_identity_hint));
@@ -839,7 +842,6 @@ impl WorkingCopy {
         }
         col = col.child(
             div()
-                .relative()
                 .flex_none()
                 .h(px(COMPOSER_H))
                 // 捕获阶段：输入框自己会把回车当换行吃掉
@@ -849,8 +851,7 @@ impl WorkingCopy {
                         this.commit(window, cx);
                     }
                 }))
-                .child(gpui_component::input::Textarea::new(&self.message).h_full().text_size(FS_BASE).line_height(relative(LH_BODY)))
-                .child(div().absolute().top(px(4.)).right(px(6.)).child(btn("recent-messages").small().quiet().icon_size(Icon::History, px(14.)).tip(t.recent_messages).on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| this.recent(ev.position(), window, cx))))),
+                .child(gpui_component::input::Textarea::new(&self.message).h_full().text_size(FS_BASE).line_height(relative(LH_BODY))),
         );
         if !check_cmd.is_empty() {
             let mut row = div()
@@ -879,12 +880,13 @@ impl WorkingCopy {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .child(div().flex_1().min_w_0().text_size(FS_SM).text_color(p.muted).child(Checkbox::new("amend").checked(amend).label(t.amend).on_click(cx.listener(|this, v: &bool, window, cx| this.toggle_amend(*v, window, cx)))))
+                // 勾选框只写名字，git 命令在悬停提示里，窄栏也不挤压右边的提交按钮
+                .child(div().flex_1().min_w_0().text_size(FS_SM).text_color(p.muted).child(Checkbox::new("amend").checked(amend).label(name_only(t.amend)).tooltip(t.amend).on_click(cx.listener(|this, v: &bool, window, cx| this.toggle_amend(*v, window, cx)))))
                 .child(btn("ai-review").small().icon_size(Icon::Review, px(14.)).text(t.ai.open).tip(t.ai.open_tip).on_click(cx.listener(|this, _, window, cx| {
                     let scope = engine::ai::scope::Scope { kind: engine::ai::scope::Kind::Worktree, ..Default::default() };
                     let _ = this.repo.update(cx, |r, cx| r.open_ai(Some(scope), window, cx));
                 })))
-                .child(btn("commit").primary().text(t.commit).disabled(!can).tip(t.commit).on_click(cx.listener(|this, _, window, cx| this.commit(window, cx)))),
+                .child(btn("commit").primary().text(t.commit).no_cmd().disabled(!can).tip(t.commit).on_click(cx.listener(|this, _, window, cx| this.commit(window, cx)))),
         )
     }
 }
@@ -1000,7 +1002,8 @@ impl Render for WorkingCopy {
             .id("working-left")
             .w(px(width))
             .flex_none()
-            .child(div().flex_none().bg(p.surface).border_b_1().border_color(p.border).child(file_list_bar(&self.filter, fold, cx)))
+            // 和右边差异视图的标题栏一样高，两栏的底边连成一条线
+            .child(div().flex().flex_col().justify_center().flex_none().h(HEAD_H).bg(p.surface).border_b_1().border_color(p.border).child(file_list_bar(&self.filter, fold, cx)))
             .child(div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll))
             .child(self.render_composer(&repo, cx));
         let right = if self.sel.is_some() && self.conflicted { self.conflict.clone().into_any_element() } else { self.diff.clone().into_any_element() };
