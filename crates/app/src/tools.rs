@@ -451,7 +451,7 @@ impl Tools {
         let mut out = vec![prose(t.tools.rebase_warning, cx)];
         out.push(div().flex().flex_wrap().items_end().gap(px(8.)).child(self.base.clone()).child(btn("load-plan").text(t.tools.load_plan).disabled(busy || in_progress).on_click(cx.listener(|this, _, window, cx| this.load_plan(window, cx)))).into_any_element());
         if !self.backup.is_empty() {
-            out.push(div().text_color(p.green).child((t.tools.rebase_done)(&self.backup)).into_any_element());
+            out.push(div().text_color(p.green_text).child((t.tools.rebase_done)(&self.backup)).into_any_element());
         }
         let Some(plan) = self.plan.clone() else { return out };
         out.push(div().child(format!("{} → {} · {}", &plan.base[..12.min(plan.base.len())], &plan.head[..12.min(plan.head.len())], self.summary(cx))).into_any_element());
@@ -531,7 +531,7 @@ impl Tools {
                     .detach();
                 }))).into_any_element());
                 if self.last.as_ref().is_some_and(|l| l.ok) {
-                    out.push(div().text_color(p.green).child(r.patch_done).into_any_element());
+                    out.push(div().text_color(p.green_text).child(r.patch_done).into_any_element());
                 }
             }
             Section::Bisect => {
@@ -547,7 +547,7 @@ impl Tools {
                         }))).into_any_element());
                     }
                     (Some(_), Some((id, subject))) => {
-                        out.push(div().text_color(p.green).child((r.bisect_found)(&id[..12.min(id.len())], &subject)).into_any_element());
+                        out.push(div().text_color(p.green_text).child((r.bisect_found)(&id[..12.min(id.len())], &subject)).into_any_element());
                         out.push(div().flex().child(btn("bisect-reset").primary().text(r.bisect_reset).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.extra(Op::BisectReset, cx).detach()))).into_any_element());
                     }
                     (Some(_), None) => {
@@ -689,7 +689,7 @@ impl Tools {
                 out.push(prose(r.lfs_hint, cx));
                 let Some(lfs) = self.lfs.clone() else { return out };
                 if lfs.version.is_none() {
-                    out.push(div().text_color(p.red).child(r.lfs_missing).into_any_element());
+                    out.push(div().text_color(p.red_text).child(r.lfs_missing).into_any_element());
                     return out;
                 }
                 out.push(
@@ -698,7 +698,7 @@ impl Tools {
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().text_color(if lfs.installed { p.text } else { p.orange }).child(if lfs.installed { r.lfs_installed } else { r.lfs_not_installed }))
+                        .child(div().text_color(if lfs.installed { p.text } else { p.orange_text }).child(if lfs.installed { r.lfs_installed } else { r.lfs_not_installed }))
                         .child(div().text_size(FS_SM).text_color(p.muted).child(lfs.version.clone().unwrap_or_default()))
                         .when(!lfs.installed, |s| s.child(btn("lfs-install").primary().text(r.lfs_install).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.extra(Op::LfsInstall, cx).detach()))))
                         .child(btn("lfs-pull").text(r.lfs_pull).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.extra(Op::LfsPull, cx).detach())))
@@ -761,7 +761,7 @@ impl Tools {
             _ => {}
         }
         if let Some(log) = self.last.as_ref().filter(|l| !l.output.is_empty() && (self.section != Section::Patch || !l.ok)) {
-            out.push(pre("last-output", &log.output, &p).when(!log.ok, |s| s.text_color(p.red)).into_any_element());
+            out.push(pre("last-output", &log.output, &p).when(!log.ok, |s| s.text_color(p.red_text)).into_any_element());
         }
         out
     }
@@ -800,7 +800,7 @@ impl Render for Tools {
         // 填满页签下面的高度；每个子页签各记各的滚动位置
         let mut page = div().flex().flex_col().flex_1().overflow_y_scrollbar().id(("toolbox", self.section as usize)).px(px(32.)).py(px(24.)).gap(px(16.));
         if !self.error.is_empty() {
-            page = page.child(div().text_color(p.red).child(self.error.clone()));
+            page = page.child(div().text_color(p.red_text).child(self.error.clone()));
         }
         let content = match self.section {
             Section::Compare => self.render_compare(cx),

@@ -7,7 +7,7 @@ use crate::i18n::{error_text, t};
 use crate::icons::{icon, Icon};
 use crate::layout;
 use crate::store;
-use crate::theme::{alpha, palette, Palette, FS_MD, FS_SM, HEAD_H, LH_BODY, R_MD};
+use crate::theme::{alpha, palette, Palette, FS_MD, FS_SM, HEAD_H, LH_BODY, R_MD, R_SM};
 use crate::time::fmt_time;
 use crate::ui::{btn, change_counts, label, sep, status_color, Btn};
 use engine::ai::scope::LineRange;
@@ -961,7 +961,7 @@ fn code_line(this: &Entity<DiffView>, v: &DiffView, ix: usize, h: usize, i: usiz
         let t3 = this.clone();
         gutter = gutter
             .cursor_pointer()
-            .child(div().absolute().left(px(4.)).top(px(2.)).size(px(16.)).rounded(px(4.)).flex().items_center().justify_center().bg(p.accent).opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(icon(Icon::Plus, px(12.), p.on_accent)))
+            .child(div().absolute().left(px(4.)).top(px(2.)).size(px(16.)).rounded(R_SM).flex().items_center().justify_center().bg(p.accent).opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(icon(Icon::Plus, px(12.), p.on_accent)))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 t3.update(cx, |v, cx| v.pick_start(h, i, cx));

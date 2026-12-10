@@ -212,7 +212,7 @@ fn intent_box(x: &Analysis, p: &Palette, a: &Ai) -> Option<Div> {
     }
     if !x.why.is_empty() {
         let list = div().flex().flex_col().flex_1().min_w_0().gap(px(4.)).children(x.why.iter().map(|w| {
-            div().flex().gap(px(6.)).child(div().flex_none().font_weight(FontWeight::BOLD).text_size(FS_MD).line_height(relative(LH_BODY)).text_color(p.green).child("›")).child(prose(w, p.green_text, p).flex_1().text_color(p.text))
+            div().flex().gap(px(6.)).child(div().flex_none().font_weight(FontWeight::BOLD).text_size(FS_MD).line_height(relative(LH_BODY)).text_color(p.green_text).child("›")).child(prose(w, p.green_text, p).flex_1().text_color(p.text))
         }));
         b = b.child(div().flex().items_start().gap(px(8.)).child(label(a.why).text_color(p.green_text)).child(list));
     }
@@ -514,7 +514,7 @@ fn skip_after_save(old: &Prefs, ignore: &[String]) -> bool {
 /// 设置对话框里忽略规则写错时，在输入框下面写出第几行、哪条、错在哪
 fn ignore_error(v: &crate::dialog::Values, cx: &App) -> AnyElement {
     match ignore::parse(&v.text("ignore")) {
-        Err(e) => div().text_size(FS_SM).text_color(palette(cx).red).child((ai(cx).ignore_bad)(e.line, &e.pattern, &e.reason)).into_any_element(),
+        Err(e) => div().text_size(FS_SM).text_color(palette(cx).red_text).child((ai(cx).ignore_bad)(e.line, &e.pattern, &e.reason)).into_any_element(),
         Ok(_) => div().into_any_element(),
     }
 }
@@ -1477,7 +1477,7 @@ impl AiReview {
             .flex_none()
             .w(px(width))
             .child(pane_head(&p).child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(head)))
-            .when(!self.error.is_empty(), |s| s.child(div().mx(px(12.)).mt(px(8.)).text_size(FS_SM).text_color(p.red).child(error_text(cx, &self.error))))
+            .when(!self.error.is_empty(), |s| s.child(div().mx(px(12.)).mt(px(8.)).text_size(FS_SM).text_color(p.red_text).child(error_text(cx, &self.error))))
             .child(div().pt(px(8.)).child(self.ignore_toggle(&rules, skip, cx)))
             .child(file_list_bar(&self.filter, fold, cx))
             .child(div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll))
@@ -1517,7 +1517,7 @@ impl AiReview {
             .mb(px(4.))
             .text_size(FS_SM)
             .child(toggle)
-            .when(bad > 0, |d| d.child(div().text_color(p.red).child((a.ignore_invalid)(bad))))
+            .when(bad > 0, |d| d.child(div().text_color(p.red_text).child((a.ignore_invalid)(bad))))
             .into_any_element()
     }
 
@@ -1881,7 +1881,7 @@ impl AiReview {
             out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.muted).child(a.ignore_all).into_any_element());
         }
         if !self.review_error.is_empty() {
-            out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.red).child(format!("{}: {}", a.review_failed, error_text(cx, &self.review_error))).into_any_element());
+            out.push(div().px(px(12.)).pb(px(8.)).text_size(FS_SM).text_color(p.red_text).child(format!("{}: {}", a.review_failed, error_text(cx, &self.review_error))).into_any_element());
         }
         if let Some(review) = self.review.clone() {
             out.extend(self.review_rows(&review, cx));
@@ -1915,7 +1915,7 @@ impl AiReview {
                             .items_center()
                             .gap(px(8.))
                             .text_size(FS_SM)
-                            .child(div().flex().flex_none().items_center().gap(px(4.)).child(dot(tone(&p, Some(item.level)).0, false).rounded(px(4.))).child(a.levels_short[item.level.index()]))
+                            .child(div().flex().flex_none().items_center().gap(px(4.)).child(dot(tone(&p, Some(item.level)).0, false).rounded_full()).child(a.levels_short[item.level.index()]))
                             .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(item.path.clone())),
                     )
                     .child(prose(&item.text, tone(&p, Some(item.level)).1, &p))
@@ -2093,7 +2093,7 @@ impl AiReview {
         for Row { i, at, whole, kind, what, files, reuse, stats } in rows {
             let mut risks = div().flex().flex_wrap().items_center().gap(px(8.));
             for (k, n) in stats.iter().enumerate().filter(|(_, n)| **n > 0) {
-                risks = risks.child(div().flex().items_center().gap(px(4.)).child(dot(tone(&p, Some(Risk::ALL[k])).0, false).rounded(px(4.))).child(format!("{} {n}", a.levels_short[k])));
+                risks = risks.child(div().flex().items_center().gap(px(4.)).child(dot(tone(&p, Some(Risk::ALL[k])).0, false).rounded_full()).child(format!("{} {n}", a.levels_short[k])));
             }
             out.push(
                 div()
@@ -2154,7 +2154,7 @@ impl AiReview {
                     .px(px(12.))
                     .py(px(4.))
                     .text_size(FS_SM)
-                    .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(tone(&p, Some(item.level)).0, false).rounded(px(4.))).child(a.levels_short[item.level.index()]))
+                    .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(tone(&p, Some(item.level)).0, false).rounded_full()).child(a.levels_short[item.level.index()]))
                     .child(div().flex_1().min_w_0().child(rich(&format!("{} — {}", item.path, item.text), tone(&p, Some(item.level)).1, &p)))
                     .into_any_element(),
             );

@@ -634,7 +634,7 @@ impl PushRight {
                     .child(btn("init").text(t.tools.init_repo).disabled(creating).on_click(cx.listener(|this, _, window, cx| this.create(false, window, cx)))),
             )
             .when(creating, |s| s.child(t.working))
-            .when(!self.error.is_empty(), |s| s.child(div().text_color(p.red).child(i18n::error_text(cx, &self.error))))
+            .when(!self.error.is_empty(), |s| s.child(div().text_color(p.red_text).child(i18n::error_text(cx, &self.error))))
             .when(!self.recent.is_empty(), |s| {
                 s.child(div().mt(px(24.)).mb(px(4.)).text_size(FS_SM).text_color(p.muted).child(t.recent)).children(self.recent.iter().enumerate().map(|(i, path)| {
                     let path = path.clone();
@@ -691,7 +691,7 @@ fn diff_preview(v: &Values, cx: &App) -> gpui::AnyElement {
                 .child(line(deleted, "-", "let color = \"red\";"))
                 .child(line(added, "+", "let color = \"blue\";")),
         )
-        .when(added == deleted, |s| s.child(div().text_size(FS_SM).text_color(p.red).child(t.diff_colors.same)))
+        .when(added == deleted, |s| s.child(div().text_size(FS_SM).text_color(p.red_text).child(t.diff_colors.same)))
         .into_any_element()
 }
 

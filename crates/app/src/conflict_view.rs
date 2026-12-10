@@ -119,7 +119,7 @@ impl Render for ConflictView {
         let p = palette(cx).clone();
         let t = t(cx);
         let Some(conflict) = &self.conflict else {
-            let (color, text) = if self.error.is_empty() { (p.muted, t.pick_file.to_owned()) } else { (p.red, error_text(cx, &self.error)) };
+            let (color, text) = if self.error.is_empty() { (p.muted, t.pick_file.to_owned()) } else { (p.red_text, error_text(cx, &self.error)) };
             return div().flex_1().p(px(16.)).text_color(color).bg(p.bg).child(text).into_any_element();
         };
         let total = self.choices.len();

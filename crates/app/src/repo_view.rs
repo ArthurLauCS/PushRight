@@ -2131,9 +2131,9 @@ impl RepoView {
                     .gap(px(12.))
                     .px(px(16.))
                     .py(px(8.))
-                    .bg(alpha(p.orange, 0.12))
+                    .bg(alpha(p.orange, p.tint))
                     .text_size(FS_SM)
-                    .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(p.orange).child(lookup(t.in_progress, what).unwrap_or(what)))
+                    .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(p.orange_text).child(lookup(t.in_progress, what).unwrap_or(what)))
                     .child(
                         div()
                             .flex_1()

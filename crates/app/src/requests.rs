@@ -733,7 +733,7 @@ impl Requests {
             if self.files_error.is_empty() {
                 div().flex().flex_1().min_w_0().min_h_0().child(self.files.clone()).into_any_element()
             } else {
-                div().flex_1().p(px(24.)).text_color(p.red).child(self.files_error.clone()).into_any_element()
+                div().flex_1().p(px(24.)).text_color(p.red_text).child(self.files_error.clone()).into_any_element()
             }
         } else {
             self.render_overview(&r, cx)
@@ -780,10 +780,10 @@ impl Requests {
                     page = page.child(div().text_color(p.muted).child(t.requests.no_reviews));
                 }
                 if !s.approved.is_empty() {
-                    page = page.child(div().text_color(p.green).child((t.requests.approved)(&s.approved.join("、"))));
+                    page = page.child(div().text_color(p.green_text).child((t.requests.approved)(&s.approved.join("、"))));
                 }
                 if !s.changes_requested.is_empty() {
-                    page = page.child(div().text_color(p.red).child((t.requests.changes)(&s.changes_requested.join("、"))));
+                    page = page.child(div().text_color(p.red_text).child((t.requests.changes)(&s.changes_requested.join("、"))));
                 }
                 if r.state == "open" && !s.mergeable.is_empty() {
                     page = page.child(heading(t.requests.merge_state.into())).child(div().child(lookup(t.requests.merge_states, &s.mergeable).unwrap_or(&s.mergeable).to_owned()));
