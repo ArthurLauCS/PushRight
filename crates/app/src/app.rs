@@ -95,9 +95,7 @@ impl PushRight {
             }
         });
 
-        let t = t(cx);
-        let mut zone_opts = vec![Opt::new("", t.system_time_zone)];
-        zone_opts.extend(time::zone_names().into_iter().map(|z| Opt::new(z.clone(), z.replace('_', " "))));
+        let zone_opts = zone_options(cx);
         let current = cx.global::<Zone>().name.clone();
         let selected = zone_opts.iter().position(|o| o.value.as_ref() == current).unwrap_or(0);
         // 普通 Vec 的下拉框搜索不过滤，可搜索的列表要用 SearchableVec
@@ -114,11 +112,14 @@ impl PushRight {
                 cx.set_global(zone);
                 cx.refresh_windows();
             }),
-            cx.subscribe(&languages, |_, _, e: &SelectEvent<Vec<Opt>>, cx| {
+            cx.subscribe_in(&languages, window, |this, _, e: &SelectEvent<Vec<Opt>>, window, cx| {
                 let SelectEvent::Confirm(Some(code)) = e else { return };
                 let locale = Locale::from_code(code);
                 store::set(cx, "locale", locale.code());
-                cx.set_global(I18n::new(locale));
+                i18n::set_locale(cx, locale);
+                // 时区的第一项「跟随系统时区」换成新语言，选中的那项不变
+                let zones = SearchableVec::new(zone_options(cx));
+                this.zones.update(cx, |s, cx| s.set_items(zones, window, cx));
                 cx.refresh_windows();
             }),
         ];
@@ -637,6 +638,13 @@ impl PushRight {
                 }))
             })
     }
+}
+
+/// 时区下拉框的选项：第一项「跟随系统时区」按当前语言写，其余是时区名
+fn zone_options(cx: &App) -> Vec<Opt> {
+    let mut opts = vec![Opt::new("", t(cx).system_time_zone)];
+    opts.extend(time::zone_names().into_iter().map(|z| Opt::new(z.clone(), z.replace('_', " "))));
+    opts
 }
 
 /// 差异配色对话框里的预览：按当前选的颜色画一行新增、一行删除

@@ -69,7 +69,7 @@ fn main() {
         let locale = i18n::Locale::from_code(&store.get::<String>("locale").unwrap_or_default());
         let zone = time::Zone::new(&store.get::<String>("timeZone").unwrap_or_default());
         cx.set_global(store);
-        cx.set_global(i18n::I18n::new(locale));
+        i18n::set_locale(cx, locale);
         cx.set_global(zone);
         layout::init(cx);
         author::init(cx);
