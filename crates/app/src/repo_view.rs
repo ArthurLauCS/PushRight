@@ -1031,31 +1031,33 @@ impl RepoView {
     fn repository_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let fresh = cx.background_spawn(async move { (engine::refs::list(&session.repo), engine::workflow::read(&session.repo), engine::forge::settings(&session.repo)) }).await;
+            let fresh = cx.background_spawn(async move { (engine::refs::list(&session.repo), engine::workflow::read(&session.repo), engine::forge::settings(&session.repo), engine::workflow::tools(&session.repo)) }).await;
             let Ok(rx) = this.update_in(cx, |this, window, cx| {
                 let forge = fresh.2.clone();
                 match fresh {
-                    (Ok(refs), workflow, _) => {
+                    (Ok(refs), workflow, _, tools) => {
                         this.refs = refs;
                         if let Ok(w) = workflow {
                             this.workflow = w;
                         }
+                        this.external_tools = tools;
                     }
-                    (Err(e), _, _) => {
+                    (Err(e), ..) => {
                         this.error = e;
                         return None;
                     }
                 }
                 let t = t(cx);
+                let groups = &t.settings_groups;
                 Some((this.ask(
-                    Spec::new(format!("{} · {}", t.repository_settings, this.path)).message(t.revert_scope).fields([
-                        Field::checkbox("disabled", t.disable_revert, this.refs.revert_disabled),
-                        Field::text("check", t.check.command).optional().value(this.workflow.check_command.clone()),
+                    Spec::new(t.repository_settings).subtitle(this.path.clone()).fields([
+                        Field::checkbox("disabled", t.disable_revert, this.refs.revert_disabled).section(groups.revert).hint(t.revert_scope),
+                        Field::text("check", t.check.command).optional().value(this.workflow.check_command.clone()).section(groups.commit),
                         Field::checkbox("auto", t.check.auto, this.workflow.check_before_commit),
                         Field::textarea("template", t.commit_template).optional().value(this.workflow.template.clone()),
-                        Field::text("diffTool", t.external_tools.diff_setting).optional().value(this.external_tools.diff.clone()),
+                        Field::text("diffTool", t.external_tools.diff_setting).optional().value(this.external_tools.diff.clone()).section(groups.tools),
                         Field::text("mergeTool", t.external_tools.merge_setting).optional().value(this.external_tools.merge.clone()),
-                        Field::select("forge", t.requests.forge, vec![(String::new(), t.requests.forge_auto.into()), ("github".into(), "GitHub".into()), ("gitlab".into(), "GitLab".into())]).value(forge.0.clone()),
+                        Field::select("forge", t.requests.forge, vec![(String::new(), t.requests.forge_auto.into()), ("github".into(), "GitHub".into()), ("gitlab".into(), "GitLab".into())]).value(forge.0.clone()).section(groups.forge),
                         Field::text("forgeUrl", t.requests.forge_url).optional().value(forge.1.clone()),
                     ]),
                     window,

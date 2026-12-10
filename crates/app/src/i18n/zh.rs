@@ -138,6 +138,7 @@ pub static MESSAGES: Messages = Messages {
         disable_revert: "禁用 revert（git config --local pushright.disableRevert true）",
         allow_revert: "允许 revert（git config --local pushright.disableRevert false）",
         revert_scope: "仅影响当前本地仓库及关联工作树，两端 PushRight 共用。禁用后不能发起或继续 revert，仍可中止。不限制终端或其他工具中的 Git。撤销已合并的改动可能影响后续合并带回的内容。",
+        settings_groups: SettingsGroups { revert: "撤销提交（revert）", commit: "提交", tools: "外部工具", forge: "拉取 / 合并请求" },
         continue_operation: |what| format!("继续（git {what} --continue）"),
         abort_operation: |what| format!("中止（git {what} --abort）"),
         discard_lines_confirm: "丢弃（git apply --reverse）",

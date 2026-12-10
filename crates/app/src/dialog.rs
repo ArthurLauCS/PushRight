@@ -4,7 +4,7 @@
 use crate::explain::explainer;
 use crate::i18n::{t, Explain};
 use crate::store;
-use crate::theme::{alpha, palette, FS_MD, FS_SM, FS_XL, LH_BODY, R_MD};
+use crate::theme::{alpha, palette, FS_MD, FS_SM, FS_XL, LH_BODY, LH_LINE, R_LG, R_MD};
 use crate::ui::{btn, label, Opt};
 use futures::channel::oneshot;
 use gpui::prelude::*;
@@ -42,14 +42,26 @@ pub struct Field {
     optional: bool,
     /// 文本框显示成圆点（令牌、密码）
     masked: bool,
+    /// 这一项开始一个新分组，分组标题画在它上面
+    section: Option<String>,
+    /// 只说明这一项的小字，画在它下面
+    hint: Option<String>,
 }
 
 impl Field {
     fn new(key: impl Into<String>, label: impl Into<String>, kind: Kind) -> Field {
-        Field { key: key.into(), label: label.into(), kind, text: String::new(), checked: false, optional: false, masked: false }
+        Field { key: key.into(), label: label.into(), kind, text: String::new(), checked: false, optional: false, masked: false, section: None, hint: None }
     }
     pub fn masked(mut self) -> Field {
         self.masked = true;
+        self
+    }
+    pub fn section(mut self, title: impl Into<String>) -> Field {
+        self.section = Some(title.into());
+        self
+    }
+    pub fn hint(mut self, text: impl Into<String>) -> Field {
+        self.hint = Some(text.into());
         self
     }
     pub fn text(key: impl Into<String>, label: impl Into<String>) -> Field {
@@ -91,6 +103,8 @@ impl Field {
 #[derive(Default)]
 pub struct Spec {
     title: String,
+    /// 标题下一行的淡色小字，如仓库路径
+    subtitle: Option<String>,
     explain: Option<&'static Explain>,
     /// 给了这个键，对话框会多一个「下次不再显示」的勾选框，勾选后记在设置的 skip:<键>
     skip_key: Option<&'static str>,
@@ -107,6 +121,10 @@ pub struct Spec {
 impl Spec {
     pub fn new(title: impl Into<String>) -> Spec {
         Spec { title: title.into(), ..Default::default() }
+    }
+    pub fn subtitle(mut self, s: impl Into<String>) -> Spec {
+        self.subtitle = Some(s.into());
+        self
     }
     pub fn explain(mut self, e: &'static Explain) -> Spec {
         self.explain = Some(e);
@@ -198,7 +216,7 @@ impl Dialog {
         self.open.is_some()
     }
 
-    /// 弹出对话框；确认返回各字段的值，取消返回 None。焦点放到第一个输入框；没有输入框时回车即确认，
+    /// 弹出对话框；确认返回各字段的值，取消返回 None。焦点放到第一个输入框；回车即确认（单行输入框里也是），
     /// 危险操作除外（回车不确认）
     pub fn ask(&mut self, spec: Spec, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<Values>> {
         if let Some(prev) = self.open.take() {
@@ -207,6 +225,7 @@ impl Dialog {
         let (tx, rx) = oneshot::channel();
         let mut subs = Vec::new();
         let mut first_input: Option<Box<dyn FnOnce(&mut Window, &mut App)>> = None;
+        let danger = spec.danger;
         let controls = spec
             .fields
             .iter()
@@ -218,8 +237,9 @@ impl Dialog {
                         s.set_value(value, window, cx);
                         s
                     });
-                    subs.push(cx.subscribe_in(&state, window, |this, _, e: &InputEvent, window, cx| match e {
-                        InputEvent::PressEnter { .. } => this.close(true, window, cx),
+                    subs.push(cx.subscribe_in(&state, window, move |this, _, e: &InputEvent, window, cx| match e {
+                        // 危险操作在输入框里回车也不确认，要点按钮
+                        InputEvent::PressEnter { .. } if !danger => this.close(true, window, cx),
                         InputEvent::Change => cx.notify(),
                         _ => {}
                     }));
@@ -343,8 +363,10 @@ impl Render for Dialog {
         let ready = self.ready(cx);
         let spec = &open.spec;
         let entity = cx.entity();
-        let mut body = div().flex().flex_col().gap(px(16.)).p(px(24.)).pb(px(12.));
-        body = body.child(div().text_size(FS_XL).font_weight(FontWeight::BOLD).line_height(relative(1.3)).child(label(&spec.title, true)));
+        let mut body = div().flex().flex_col().min_w_0().gap(px(16.)).p(px(24.));
+        let title = div().text_size(FS_XL).font_weight(FontWeight::BOLD).line_height(relative(1.3)).child(label(&spec.title, true));
+        let subtitle = spec.subtitle.as_ref().map(|s| div().text_size(FS_SM).text_color(p.muted).line_height(relative(LH_LINE)).child(s.clone()));
+        body = body.child(div().flex().flex_col().gap(px(4.)).child(title).children(subtitle));
         if let Some(e) = spec.explain {
             body = body.child(explainer(e, cx));
         }
@@ -353,11 +375,15 @@ impl Render for Dialog {
             body = body.child(prose(m));
         }
         if let Some(w) = &spec.warning {
-            body = body.child(div().px(px(12.)).py(px(8.)).rounded(R_MD).text_color(p.red).bg(alpha(p.red, 0.12)).line_height(relative(LH_BODY)).child(w.clone()));
+            body = body.child(div().px(px(12.)).py(px(8.)).rounded(R_MD).text_color(p.red_text).bg(alpha(p.red, p.tint)).line_height(relative(LH_BODY)).child(w.clone()));
         }
         for (i, (f, c)) in spec.fields.iter().zip(&open.controls).enumerate() {
-            let caption = || div().text_size(FS_SM).text_color(p.muted).child(f.label.clone());
-            body = body.child(match c {
+            // 分组标题：一行粗体字，右边一条细线引到卡片边
+            if let Some(section) = &f.section {
+                body = body.child(div().flex().items_center().gap(px(10.)).pt(px(4.)).font_weight(FontWeight::BOLD).child(section.clone()).child(div().flex_1().h(px(1.)).bg(p.border)));
+            }
+            let caption = || div().text_size(FS_SM).text_color(p.muted).line_height(relative(LH_BODY)).child(f.label.clone());
+            let control = match c {
                 Control::Input(state) => {
                     let input = Input::new(state).text_size(FS_MD).when(invalid(f, c, cx), |s| s.border_color(p.red));
                     div().flex().flex_col().gap(px(4.)).child(caption()).child(input).into_any_element()
@@ -380,29 +406,34 @@ impl Render for Dialog {
                     .into_any_element(),
                 Control::Choice(choice) => {
                     let Kind::Radio(options) = &f.kind else { unreachable!() };
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(caption().pb(px(8.)))
-                        .children(options.iter().enumerate().map(|(j, (_, text))| {
-                            let entity = entity.clone();
-                            Radio::new(("dlg-radio", i * 100 + j)).checked(*choice == Some(j)).label(SharedString::from(text.clone())).on_click(move |_, _, cx| {
-                                entity.update(cx, |d, cx| {
-                                    if let Some(Control::Choice(c)) = d.open.as_mut().map(|o| &mut o.controls[i]) {
-                                        *c = Some(j);
-                                    }
-                                    cx.notify();
-                                })
+                    // 标题和选项之间与其他输入项一样隔 4px，选项之间 8px
+                    let radios = div().flex().flex_col().gap(px(8.)).children(options.iter().enumerate().map(|(j, (_, text))| {
+                        let entity = entity.clone();
+                        Radio::new(("dlg-radio", i * 100 + j)).checked(*choice == Some(j)).label(SharedString::from(text.clone())).on_click(move |_, _, cx| {
+                            entity.update(cx, |d, cx| {
+                                if let Some(Control::Choice(c)) = d.open.as_mut().map(|o| &mut o.controls[i]) {
+                                    *c = Some(j);
+                                }
+                                cx.notify();
                             })
-                        }))
-                        .into_any_element()
+                        })
+                    }));
+                    div().flex().flex_col().gap(px(4.)).child(caption()).child(radios).into_any_element()
                 }
                 Control::Select(state) => div().flex().flex_col().gap(px(4.)).child(caption()).child(Select::new(state)).into_any_element(),
                 Control::Color(state) => {
                     let Kind::Color(swatches) = &f.kind else { unreachable!() };
                     div().flex().items_center().gap(px(12.)).child(ColorPicker::new(state).featured_colors(swatches.clone())).child(f.label.clone()).into_any_element()
                 }
+            };
+            body = body.child(match &f.hint {
+                // 勾选框的说明和它的文字对齐（缩进勾选框和间距的宽度）
+                Some(hint) => {
+                    let indent = if matches!(c, Control::Check(_)) { px(24.) } else { px(0.) };
+                    let hint = div().pl(indent).text_size(FS_SM).text_color(p.muted).line_height(relative(LH_BODY)).child(hint.clone());
+                    div().flex().flex_col().gap(px(4.)).child(control).child(hint).into_any_element()
+                }
+                None => control,
             });
         }
         if let Some(preview) = spec.preview {
@@ -421,15 +452,16 @@ impl Render for Dialog {
                 })),
             );
         }
-        // 窗口矮、内容要滚动时按钮钉在底部，不用滚到底才能确认
+        // 窗口矮、内容要滚动时按钮钉在底部，不用滚到底才能确认；上面一条细线和正文分开
         let buttons = div()
             .flex()
             .flex_none()
             .justify_end()
             .gap(px(8.))
             .px(px(24.))
-            .pt(px(12.))
-            .pb(px(24.))
+            .py(px(16.))
+            .border_t_1()
+            .border_color(p.border)
             .child(btn("dlg-cancel").text(t.cancel).h(px(32.)).on_click(cx.listener(|this, _, window, cx| this.close(false, window, cx))))
             .child(
                 btn("dlg-ok")
@@ -447,12 +479,14 @@ impl Render for Dialog {
             .max_h(relative(0.9))
             .flex()
             .flex_col()
-            .bg(p.surface)
+            .overflow_hidden()
+            .bg(p.bg)
             .border_1()
             .border_color(p.border)
-            .rounded(R_MD)
+            .rounded(R_LG)
             .shadow(crate::theme::overlay_shadow(&p))
-            .child(div().id("dialog-body").flex_1().min_h_0().overflow_y_scrollbar().child(body))
+            // 正文按内容定高，卡片到窗口 90% 时由它收缩出滚动条；每次打开换一个滚动位置
+            .child(div().h_auto().overflow_y_scrollbar().id(("dialog-body", open.serial)).child(body))
             .child(buttons)
             .with_animation(("pop", open.serial), Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()), |el, d| el.opacity(d).mt(px(8. * (1. - d))));
         let _ = window;

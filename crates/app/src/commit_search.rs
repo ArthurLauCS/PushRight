@@ -126,13 +126,15 @@ impl Render for CommitSearch {
         let form = div()
             .flex()
             .flex_none()
+            .min_w_0()
             .items_center()
             .gap(px(8.))
             .px(px(12.))
             .py(px(4.))
             .text_color(p.muted)
             .child(icon(Icon::Search, px(14.), p.muted))
-            .child(div().flex_none().w(px(170.)).child(Select::new(&self.kind).small().h(CONTROL_SM)))
+            // 收起时只写名字；展开的列表带 git 命令，放宽到写得下最长的一项
+            .child(div().flex_none().w(px(170.)).child(Select::new(&self.kind).small().h(CONTROL_SM).menu_width(px(360.))))
             // 输入框自带的 h() 只管多行，单行用最小高度撑到和按钮一样高
             .child(div().flex_1().min_w_0().child(Input::new(&self.query).small().min_h(CONTROL_SM).text_size(FS_SM)))
             .when(showing, |s| s.child(btn("search-close").small().quiet().icon_size(Icon::Close, px(14.)).tip(t.search.close).on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))))
@@ -142,8 +144,8 @@ impl Render for CommitSearch {
             .child(btn("first-parent").small().quiet().text(t.graph_view.first_parent).on(first_parent).disabled(loading_all).tip(t.graph_view.first_parent_hint).on_click(cx.listener(|this, _, _, cx| {
                 let _ = this.repo.update(cx, |r, cx| r.set_graph_pref(true, cx));
             })));
-        let note = |text: String| div().px(px(12.)).py(px(4.)).text_color(p.muted).child(text);
-        let mut el = div().flex().flex_col().flex_none().max_h(relative(0.45)).border_b_1().border_color(p.border).text_size(FS_SM).child(form);
+        let note = |text: String| div().min_w_0().truncate().px(px(12.)).py(px(4.)).text_color(p.muted).child(text);
+        let mut el = div().flex().flex_col().flex_none().min_w_0().max_h(relative(0.45)).border_b_1().border_color(p.border).text_size(FS_SM).child(form);
         if !self.error.is_empty() {
             el = el.child(note(self.error.clone()));
         }
@@ -154,7 +156,8 @@ impl Render for CommitSearch {
                 format!("{}{}", (t.search.results)(results.len()), if self.more { "+" } else { "" })
             };
             let head = if self.history.is_empty() { head } else { format!("{} · {head}", (t.search.file_history)(&self.history)) };
-            let mut list = div().id("search-results").h_auto().min_h_0().overflow_y_scrollbar().border_t_1().border_color(p.border).bg(p.surface).child(note(head));
+            // 按内容定高，到抽屉的高度上限时由它收缩出滚动条
+            let mut list = div().h_auto().overflow_y_scrollbar().id("search-results").border_t_1().border_color(p.border).bg(p.surface).child(note(head));
             for c in results {
                 let id = c.id.clone();
                 list = list.child(
@@ -177,7 +180,7 @@ impl Render for CommitSearch {
                         }))
                         .child(div().flex_none().text_color(p.muted).child(c.id[..8.min(c.id.len())].to_owned()))
                         .child(div().flex_1().min_w_0().truncate().child(c.subject.clone()))
-                        .child(div().flex_none().whitespace_nowrap().text_color(author_color(&c.author, cx)).child(c.author.clone()))
+                        .child(div().flex_none().max_w(px(160.)).truncate().text_color(author_color(&c.author, cx)).child(c.author.clone()))
                         .child(div().flex_none().whitespace_nowrap().text_color(p.muted).child(fmt_time(cx, c.time))),
                 );
             }
