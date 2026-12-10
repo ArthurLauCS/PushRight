@@ -14,7 +14,7 @@ use engine::ai::scope::LineRange;
 use engine::diff::{Diff, Line, Options};
 use engine::forge::{spot, Note, Spot};
 use gpui::prelude::*;
-use gpui::{actions, div, img, list, px, AnyElement, AnyView, AnyWeakView, App, ClipboardItem, Context, Entity, FocusHandle, FontStyle, FontWeight, Global, HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, ScrollWheelEvent, SharedString, StyledText, Task, Window};
+use gpui::{actions, div, img, list, px, relative, AnyElement, AnyView, AnyWeakView, App, ClipboardItem, Context, Entity, FocusHandle, FontStyle, FontWeight, Global, HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, ScrollWheelEvent, SharedString, StyledText, Task, Window};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::ActiveTheme;
@@ -1050,9 +1050,11 @@ fn render_item(this: &Entity<DiffView>, ix: usize, cx: &App) -> AnyElement {
         Item::Note(k) => {
             let n = &v.notes[k];
             let time = n.created.parse::<jiff::Timestamp>().map(|t| fmt_time(cx, t.as_second())).unwrap_or_default();
+            // 右边多留出常驻滚动条的宽度，评论框的边不被它盖住
             div()
                 .py(px(4.))
-                .px(px(12.))
+                .pl(px(12.))
+                .pr(px(18.))
                 .child(
                     div()
                         .px(px(12.))
@@ -1136,7 +1138,7 @@ impl Render for DiffView {
             .id("diff-path")
             .flex()
             .flex_1()
-            .min_w(px(120.))
+            .min_w(px(100.))
             .items_center()
             .gap(px(8.))
             .overflow_hidden()
@@ -1147,8 +1149,9 @@ impl Render for DiffView {
                     .flex()
                     .min_w_0()
                     .overflow_hidden()
+                    // 目录先缩到没有；文件名不跟着按比例缩，比整行还长时才省略
                     .children(dir.map(|d| div().min_w_0().flex_shrink(100.).truncate().text_color(p.muted).child(d)))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::BOLD).child(name)),
+                    .child(div().flex_shrink_0().max_w(relative(1.)).min_w_0().truncate().font_weight(FontWeight::BOLD).child(name)),
             )
             .children(self.counts.map(|(a, d)| change_counts(a, d, &p)));
         let since = self.since.clone().map(|(on, toggle)| {
@@ -1160,10 +1163,12 @@ impl Render for DiffView {
                 .child(btn("since-review").small().text(t.review.since).on(on).tip(t.review.since_tip).on_click(move |_, _, cx| toggle(true, cx)))
                 .child(btn("all-changes").small().text(t.review.all).on(!on).tip(t.review.all_tip).on_click(move |_, _, cx| all(false, cx)))
         });
-        // 右边：紧凑的工具按钮；窄到放不下时整组换到第二行，不往左压到别的栏上
+        // 右边：紧凑的工具按钮；窄到放不下时整组换到第二行，不往左压到别的栏上；比整栏还宽时组内再折行，按钮不被裁掉
         let tools = div()
             .flex()
-            .flex_none()
+            .flex_wrap()
+            .flex_shrink(1.)
+            .min_w_0()
             .items_center()
             .gap(px(2.))
             .child(tool("prev", Icon::Up, t.diff_tools.previous.into(), false).disabled(!has_hunks).on_click(cx.listener(|this, _, _, cx| this.jump(false, cx))))
@@ -1207,7 +1212,7 @@ impl Render for DiffView {
             .child(tools);
 
         let note = |text: String| div().p(px(16.)).text_color(p.muted).text_size(FS_MD).child(text);
-        let mut area = div().relative().flex().flex_col().flex_1().min_h_0().bg(p.bg).text_size(FS_SM).line_height(px(LINE_H));
+        let mut area = div().relative().flex().flex_col().flex_1().min_w_0().min_h_0().bg(p.bg).text_size(FS_SM).line_height(px(LINE_H));
         if !self.error.is_empty() {
             area = area.child(note(self.error.clone()));
         }
@@ -1239,11 +1244,12 @@ impl Render for DiffView {
         let paged_button = |cx: &mut Context<Self>| btn("paged").text(t.tools.paged_preview).disabled(self.loading).on_click(cx.listener(|this, _, _, cx| this.load_page(0, cx)));
         match self.diff().cloned() {
             // 还没选文件：提示放在整块区域的正中
-            None => area = area.child(note(t.pick_file.into()).flex_1().items_center()),
+            None => area = area.child(note(t.pick_file.into()).flex_1().flex().items_center().justify_center()),
             Some(d) if d.binary => {
                 area = match &d.images {
+                    // 前后两张图并排，图高时在区域里上下滚动
                     Some(images) if images.iter().any(Option::is_some) => area.child(
-                        div().flex().gap(px(16.)).p(px(16.)).children(images.iter().enumerate().map(|(i, src)| {
+                        div().flex().items_start().gap(px(16.)).p(px(16.)).flex_1().overflow_y_scrollbar().id("diff-images").children(images.iter().enumerate().map(|(i, src)| {
                             let caption = if i > 0 { t.tools.after } else { t.tools.before };
                             div()
                                 .flex_1()
@@ -1267,7 +1273,7 @@ impl Render for DiffView {
             Some(d) if d.hunks.is_empty() => area = area.child(note(t.no_diff.into())),
             Some(d) => {
                 if self.mode != Mode::Readonly && self.page.is_none() && partial_blocked(cx) {
-                    area = area.child(div().px(px(12.)).py(px(8.)).text_color(p.orange).text_size(FS_MD).child(t.diff_tools.filtered));
+                    area = area.child(div().flex_none().px(px(12.)).py(px(8.)).text_color(p.orange_text).bg(alpha(p.orange, p.tint)).text_size(FS_MD).child(t.diff_tools.filtered));
                 }
                 let this = cx.entity();
                 let width = self.width.clone();
@@ -1382,10 +1388,10 @@ impl Render for DiffView {
                 area = area.child(body);
                 let total: usize = d.hunks.iter().map(|h| h.lines.len()).sum();
                 if total > MAX_LINES {
-                    area = area.child(div().flex().items_center().justify_center().gap(px(12.)).py(px(8.)).text_color(p.muted).child((t.truncated)(MAX_LINES)).when(paged, |s| s.child(paged_button(cx))));
+                    area = area.child(div().flex().flex_none().items_center().justify_center().gap(px(12.)).py(px(8.)).text_color(p.muted).child((t.truncated)(MAX_LINES)).when(paged, |s| s.child(paged_button(cx))));
                 }
                 if d.clipped {
-                    area = area.child(div().py(px(8.)).flex().justify_center().text_color(p.muted).child(t.tools.clipped_line));
+                    area = area.child(div().py(px(8.)).flex().flex_none().justify_center().text_color(p.muted).child(t.tools.clipped_line));
                 }
             }
         }

@@ -3,11 +3,11 @@
 use crate::diff_view::{code_line_h, code_size};
 use crate::i18n::{error_text, t};
 use crate::icons::Icon;
-use crate::theme::{alpha, palette, FS_MD, FS_SM};
+use crate::theme::{alpha, palette, FS_MD, FS_SM, HEAD_H, LH_BODY};
 use crate::ui::{btn, label};
 use engine::conflict::{Block, Conflict, Side};
 use gpui::prelude::*;
-use gpui::{div, px, Context, Entity, EventEmitter, FontWeight, ScrollHandle, Subscription, Window};
+use gpui::{div, px, relative, Context, Entity, EventEmitter, FontWeight, ScrollHandle, Subscription, Window};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 
@@ -141,7 +141,7 @@ impl Render for ConflictView {
             (t.conflict_hint)(total)
         };
         let hint = format!("{what}{}", if self.rebasing { format!(" {}", t.rebase_conflict_hint) } else { String::new() });
-        // 说明独占一行，按钮在下面一行并可换行：按钮再长也不会把说明挤成一列
+        // 按钮一栏和左边文件栏的标题一样高，底边连成一条线；放不下时才换行。说明在下面单独一行，长了照样折行
         let mut header = div()
             .flex()
             .flex_none()
@@ -149,13 +149,13 @@ impl Render for ConflictView {
             .items_center()
             .justify_end()
             .gap(px(8.))
-            .min_h(px(44.))
+            .min_h(HEAD_H)
             .px(px(12.))
-            .py(px(8.))
+            .py(px(5.))
             .border_b_1()
             .border_color(p.border)
-            .bg(p.surface)
-            .child(div().w_full().text_color(p.orange).text_size(FS_MD).child(hint));
+            .bg(p.surface);
+        let hint = div().flex_none().px(px(12.)).py(px(8.)).border_b_1().border_color(p.border).bg(alpha(p.orange, p.tint)).text_color(p.orange_text).text_size(FS_MD).line_height(relative(LH_BODY)).child(hint);
         if !whole && total > 0 {
             header = header
                 .child(div().text_size(FS_SM).text_color(p.muted).whitespace_nowrap().child((t.conflict_chosen)(chosen, total)))
@@ -165,11 +165,13 @@ impl Render for ConflictView {
         if self.external {
             header = header.child(btn("external-merge").small().text(t.external_tools.merge).on_click(cx.listener(|_, _, _, cx| cx.emit(ConflictEvent::External))));
         }
+        // 按钮只写名字，git 命令在悬停提示里
+        let (take_ours, take_theirs) = (if ours_deleted { t.take_ours_deleted } else { t.take_ours }, if theirs_deleted { t.take_theirs_deleted } else { t.take_theirs });
         header = header
-            .child(btn("take-ours").small().text(if ours_deleted { t.take_ours_deleted } else { t.take_ours }).on_click(cx.listener(|_, _, _, cx| cx.emit(ConflictEvent::Take(false)))))
-            .child(btn("take-theirs").small().text(if theirs_deleted { t.take_theirs_deleted } else { t.take_theirs }).on_click(cx.listener(|_, _, _, cx| cx.emit(ConflictEvent::Take(true)))));
+            .child(btn("take-ours").small().text(take_ours).no_cmd().tip(take_ours).on_click(cx.listener(|_, _, _, cx| cx.emit(ConflictEvent::Take(false)))))
+            .child(btn("take-theirs").small().text(take_theirs).no_cmd().tip(take_theirs).on_click(cx.listener(|_, _, _, cx| cx.emit(ConflictEvent::Take(true)))));
         if !whole {
-            header = header.child(btn("resolve").small().primary().text(t.resolve).disabled(!done).on_click(cx.listener(|this, _, _, cx| this.resolve(cx))));
+            header = header.child(btn("resolve").small().primary().text(t.resolve).no_cmd().tip(t.resolve).disabled(!done).on_click(cx.listener(|this, _, _, cx| this.resolve(cx))));
         }
 
         // 长行折行显示：这里没有横向滚动，不折行就看不到行尾的改动
@@ -197,7 +199,8 @@ impl Render for ConflictView {
                             .px(px(12.))
                             .py(px(4.))
                             .text_size(FS_SM)
-                            .child(div().flex_1().flex().items_baseline().font_weight(FontWeight::BOLD).child(label(name, true)).child(div().ml(px(8.)).font_weight(FontWeight::NORMAL).text_color(p.muted).child(small.to_owned())))
+                            // 分支名、提交说明再长也只占这一行剩下的地方，右边的按钮不被挤出去
+                            .child(div().flex_1().min_w_0().flex().items_baseline().font_weight(FontWeight::BOLD).child(label(name, true)).child(div().ml(px(8.)).min_w_0().flex_shrink(4.).truncate().font_weight(FontWeight::NORMAL).text_color(p.muted).child(small.to_owned())))
                     };
                     let shown = |text: &str| if text.is_empty() { t.empty_side.to_owned() } else { text.to_owned() };
                     let pick = |id: &'static str, text: &'static str, on: bool, which: &'static str, cx: &mut Context<Self>| btn((id, i)).small().text(text).on(on).on_click(cx.listener(move |this, _, window, cx| this.choose(i, which, window, cx)));
@@ -223,6 +226,6 @@ impl Render for ConflictView {
                 }
             };
         }
-        div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(p.bg).child(header).child(div().relative().flex_1().min_h_0().child(body).vertical_scrollbar(&self.scroll)).into_any_element()
+        div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(p.bg).child(header).child(hint).child(div().relative().flex_1().min_h_0().child(body).vertical_scrollbar(&self.scroll)).into_any_element()
     }
 }

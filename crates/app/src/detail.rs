@@ -290,12 +290,13 @@ impl DetailView {
             .gap(px(10.))
             .text_size(FS_SM)
             .text_color(p.muted)
-            .child(div().id("strip-author").font_weight(FontWeight::BOLD).text_color(author_color(&detail.author, cx)).tooltip(move |window, cx| Tooltip::new(who.clone()).build(window, cx)).child(detail.author.clone()))
+            .child(div().id("strip-author").max_w(px(200.)).truncate().font_weight(FontWeight::BOLD).text_color(author_color(&detail.author, cx)).tooltip(move |window, cx| Tooltip::new(who.clone()).build(window, cx)).child(detail.author.clone()))
             .child(fmt_time(cx, detail.author_time))
             .child(hash)
             .children(toggle);
         let text = div()
             .id("commit-body")
+            .min_w_0()
             .h_auto()
             .max_h(px(160.))
             .overflow_y_scrollbar()
@@ -310,6 +311,7 @@ impl DetailView {
             .flex()
             .flex_col()
             .flex_none()
+            .min_w_0()
             .gap(px(6.))
             .px(px(14.))
             .py(px(9.))
@@ -324,11 +326,12 @@ impl DetailView {
     fn render_parents(&self, detail: &Detail, cx: &App) -> impl IntoElement {
         let p = palette(cx).clone();
         let embedded = self.embedded;
-        div().flex().flex_none().gap(px(8.)).text_size(FS_SM).text_color(p.muted).child(t(cx).parents).children(detail.parents.iter().map(|parent| {
+        div().flex().min_w_0().flex_shrink(4.).overflow_hidden().gap(px(8.)).text_size(FS_SM).text_color(p.muted).child(div().flex_none().child(t(cx).parents)).children(detail.parents.iter().map(|parent| {
             let id = parent.clone();
             let repo = self.repo.clone();
             div()
                 .id(SharedString::from(format!("parent-{parent}")))
+                .flex_none()
                 .text_color(if embedded { p.muted } else { p.accent })
                 .when(!embedded, |s| s.cursor_pointer().hover(|s| s.underline()))
                 .child(parent[..8.min(parent.len())].to_owned())
@@ -407,7 +410,8 @@ impl Render for DetailView {
             .bg(p.bg)
             .border_r_1()
             .border_color(p.border)
-            .child(pane_head(&p).child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child((t.files)(detail.files.len()))).children(parents))
+            // 合并提交的父提交多，栏窄时它先缩，「改动文件 (N)」留着
+            .child(pane_head(&p).child(div().min_w_0().truncate().font_weight(FontWeight::BOLD).child((t.files)(detail.files.len()))).child(div().flex_1()).children(parents))
             .child(div().pt(px(4.)).child(file_list_bar(&self.filter, fold, cx)))
             .child(div().relative().flex_1().min_h_0().child(rows).vertical_scrollbar(&self.scroll));
         let right = if self.error.is_empty() {

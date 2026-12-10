@@ -4,18 +4,20 @@
 use crate::icons::{icon, Icon};
 use crate::theme::{alpha, palette, Palette, CONTROL_SM, FS_BASE, FS_SM, HEAD_H, R_LG, R_MD};
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, App, ClickEvent, ElementId, Hsla, Pixels, SharedString, Window};
+use gpui::{div, px, relative, AnyElement, App, ClickEvent, ElementId, Hsla, Pixels, SharedString, Window};
 use gpui_component::tooltip::Tooltip;
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// 文案末尾的「（git …）」拆出来单独排：名字是主角，命令退后；地方不够时由调用方关掉
+/// 文案末尾的「（git …）」拆出来单独排：名字是主角，命令退后；地方不够时由调用方关掉。
+/// 放不下时命令先缩成省略号，名字最后才缩
 pub fn label(text: &str, show_cmd: bool) -> AnyElement {
     match text.strip_suffix('）').and_then(|t| t.rfind("（git ").map(|at| (&t[..at], &t[at + "（".len()..]))) {
         Some((name, cmd)) => {
-            let row = div().flex().items_baseline().min_w_0().child(name.to_owned());
+            // 名字不跟着按比例缩（缩零点几像素也会出省略号），比整行还长时才省略
+            let row = div().flex().items_baseline().min_w_0().child(div().flex_shrink_0().max_w(relative(1.)).min_w_0().truncate().child(name.to_owned()));
             if show_cmd {
-                row.child(div().ml(px(8.)).text_size(FS_SM).opacity(0.7).child(cmd.to_owned())).into_any_element()
+                row.child(div().ml(px(8.)).min_w_0().truncate().text_size(FS_SM).opacity(0.7).child(cmd.to_owned())).into_any_element()
             } else {
                 row.into_any_element()
             }
@@ -41,6 +43,7 @@ pub struct Btn {
     on: bool,
     disabled: bool,
     show_cmd: bool,
+    shrink: bool,
     tip: Option<SharedString>,
     height: Option<Pixels>,
     pad: Option<Pixels>,
@@ -59,6 +62,7 @@ pub fn btn(id: impl Into<ElementId>) -> Btn {
         on: false,
         disabled: false,
         show_cmd: true,
+        shrink: false,
         tip: None,
         height: None,
         pad: None,
@@ -110,6 +114,11 @@ impl Btn {
     /// 不显示文案末尾的 git 命令
     pub fn no_cmd(mut self) -> Self {
         self.show_cmd = false;
+        self
+    }
+    /// 地方不够时跟着变窄，文字末尾缩成省略号（文字是提交说明之类可长可短的内容时用）
+    pub fn shrink(mut self) -> Self {
+        self.shrink = true;
         self
     }
     pub fn tip(mut self, tip: impl Into<SharedString>) -> Self {
@@ -172,7 +181,7 @@ impl RenderOnce for Btn {
             el = el.child(icon(name, size, fg));
         }
         if let Some(text) = &self.text {
-            el = el.child(label(text, self.show_cmd));
+            el = if self.shrink { el.flex_shrink(1.).min_w_0().justify_start().child(div().min_w_0().truncate().child(text.clone())) } else { el.child(label(text, self.show_cmd)) };
         }
         if let Some(tip) = self.tip {
             el = el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
@@ -241,11 +250,13 @@ pub fn change_counts(added: u32, deleted: u32, p: &Palette) -> gpui::Div {
         .when(deleted > 0, |s| s.child(div().text_color(p.red_text).child(format!("−{deleted}"))))
 }
 
-/// 可点掉的筛选条件：提交图的作者聚焦、分支筛选
+/// 可点掉的筛选条件：提交图的作者聚焦、分支筛选。名字长时缩成省略号，不盖住旁边的列头
 pub fn chip(id: impl Into<ElementId>, text: impl Into<SharedString>, color: Hsla, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl IntoElement {
     div()
         .id(id)
-        .flex_none()
+        .min_w_0()
+        .max_w(px(240.))
+        .truncate()
         .px(px(8.))
         .border_1()
         .border_color(color)
@@ -274,6 +285,10 @@ impl gpui_component::searchable_list::SearchableListItem for Opt {
     type Value = SharedString;
     fn title(&self) -> SharedString {
         self.label.clone()
+    }
+    /// 收起的下拉框只写名字，末尾的 git 命令留给展开的列表
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(div().min_w_0().truncate().child(name_only(&self.label).to_owned()).into_any_element())
     }
     fn value(&self) -> &SharedString {
         &self.value

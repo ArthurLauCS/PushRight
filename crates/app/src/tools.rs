@@ -40,6 +40,8 @@ const ACTIONS: [&str; 6] = ["pick", "reword", "edit", "squash", "fixup", "drop"]
 struct PlanStep {
     action: Entity<SelectState<Vec<Opt>>>,
     message: Entity<TextareaState>,
+    /// 换动作时重画（说明框只在 reword / squash 时出现）；重新载入计划时跟着这一步一起丢掉
+    _sub: Subscription,
 }
 
 pub struct Tools {
@@ -299,22 +301,21 @@ impl Tools {
                     let t = t(cx);
                     let opts: Vec<Opt> = ACTIONS.iter().map(|a| Opt::new(*a, lookup(t.tools.rebase_actions, a).unwrap_or(a))).collect();
                     let message = s.message.clone();
-                    w.update(cx, |_, window, cx| {
-                        let action = cx.new(|cx| SelectState::new(opts, Some(IndexPath::new(selected)), window, cx));
-                        let msg = cx.new(|cx| {
-                            let mut m = TextareaState::new(window, cx).rows(3);
-                            m.set_value(message, window, cx);
-                            m
-                        });
-                        PlanStep { action, message: msg }
-                    })
-                    .expect("window")
+                    let (action, message) = w
+                        .update(cx, |_, window, cx| {
+                            let action = cx.new(|cx| SelectState::new(opts, Some(IndexPath::new(selected)), window, cx));
+                            let msg = cx.new(|cx| {
+                                let mut m = TextareaState::new(window, cx).rows(3);
+                                m.set_value(message, window, cx);
+                                m
+                            });
+                            (action, msg)
+                        })
+                        .expect("window");
+                    let _sub = cx.subscribe(&action, |_, _, _: &SelectEvent<Vec<Opt>>, cx| cx.notify());
+                    PlanStep { action, message, _sub }
                 })
                 .collect();
-            for step in &this.steps {
-                let sub = cx.subscribe(&step.action, |_, _, _: &SelectEvent<Vec<Opt>>, cx| cx.notify());
-                this._subs.push(sub);
-            }
             this.plan = Some(plan);
             this.update_refs = false;
             this.preview = None;
@@ -436,7 +437,7 @@ impl Tools {
             })));
         let mut out = vec![form.into_any_element()];
         if self.comparison.is_some() {
-            out.push(div().flex().flex_col().flex_1().min_h(px(300.)).child(self.compare_detail.clone()).into_any_element());
+            out.push(div().flex().flex_col().flex_1().min_w_0().min_h(px(300.)).child(self.compare_detail.clone()).into_any_element());
         }
         out
     }
@@ -466,10 +467,12 @@ impl Tools {
                 .child(btn(("up", i)).small().icon_size(Icon::Up, px(14.)).tip(t.tools.up).disabled(busy || i == 0).on_click(cx.listener(move |this, _, _, cx| this.move_step(i, true, cx))))
                 .child(btn(("down", i)).small().icon_size(Icon::Down, px(14.)).tip(t.tools.down).disabled(busy || i + 1 == n).on_click(cx.listener(move |this, _, _, cx| this.move_step(i, false, cx))))
                 .child(div().w(px(120.)).child(Select::new(&self.steps[i].action).small()))
+                // 提交说明再长也缩在卡片里，末尾省略
                 .child(
                     btn(("preview", i))
                         .small()
                         .quiet()
+                        .shrink()
                         .on(self.preview.as_deref() == Some(&step.id))
                         .text(format!("{}  {}", &step.id[..8.min(step.id.len())], step.subject))
                         .tip(t.tools.preview_step)
@@ -479,12 +482,12 @@ impl Tools {
             for b in &step.branches {
                 row = row.child(div().px(px(8.)).bg(p.accent_soft).rounded(crate::theme::R_MD).text_color(p.accent).text_size(FS_SM).child(b.trim_start_matches("refs/heads/").to_owned()));
             }
-            let mut card = div().px(px(16.)).py(px(12.)).bg(p.surface).rounded(R_MD).child(row);
+            let mut card = div().min_w_0().px(px(16.)).py(px(12.)).bg(p.surface).rounded(R_MD).child(row);
             if action == "reword" || action == "squash" {
-                card = card.child(div().mt(px(8.)).text_color(p.muted).child(t.tools.rebase_message).child(Textarea::new(&self.steps[i].message)));
+                card = card.child(div().mt(px(8.)).flex().flex_col().gap(px(4.)).text_color(p.muted).child(t.tools.rebase_message).child(Textarea::new(&self.steps[i].message)));
             }
             if self.preview.as_deref() == Some(&step.id) {
-                card = card.child(div().mt(px(12.)).h(px(360.)).flex().border_t_1().border_color(p.border).child(self.preview_detail.clone()));
+                card = card.child(div().mt(px(12.)).h(px(360.)).min_w_0().flex().border_t_1().border_color(p.border).child(self.preview_detail.clone()));
             }
             out.push(card.into_any_element());
         }
@@ -511,7 +514,7 @@ impl Tools {
         match self.section {
             Section::Patch => {
                 out.push(prose(r.patch_hint, cx));
-                out.push(div().text_color(p.muted).child(r.patch_text).child(Textarea::new(&self.patch).text_size(FS_SM)).into_any_element());
+                out.push(div().flex().flex_col().gap(px(4.)).text_color(p.muted).child(r.patch_text).child(Textarea::new(&self.patch).text_size(FS_SM)).into_any_element());
                 out.push(Checkbox::new("patch-index").checked(self.index).label(r.patch_index).on_click(cx.listener(|this, v: &bool, _, cx| {
                     this.index = *v;
                     cx.notify();
@@ -588,9 +591,10 @@ impl Tools {
                     let path = format!("{root}/{}", m.path);
                     list = list.child(
                         row(i == 0)
-                            .child(div().child(m.path.clone()))
-                            .child(div().text_color(p.muted).child(m.id[..12.min(m.id.len())].to_owned()))
-                            .child(div().flex_1().text_color(if m.state != "ok" { p.orange } else { p.muted }).child(lookup(r.submodule_states, m.state).unwrap_or(m.state)))
+                            // 路径长时缩成省略号，按钮留在行里
+                            .child(div().min_w_0().truncate().child(m.path.clone()))
+                            .child(div().flex_none().text_color(p.muted).child(m.id[..12.min(m.id.len())].to_owned()))
+                            .child(div().flex_1().min_w_0().truncate().text_color(if m.state != "ok" { p.orange_text } else { p.muted }).child(lookup(r.submodule_states, m.state).unwrap_or(m.state)))
                             .when(m.state != "missing", |s| s.child(btn(SharedString::from(format!("open-{}", m.path))).small().text(r.submodule_open).on_click(cx.listener(move |this, _, window, cx| {
                                 let path = path.clone();
                                 let _ = this.repo.update(cx, |r, cx| r.open_path(path, window, cx));
@@ -660,17 +664,18 @@ impl Tools {
                         for (title, list) in [(r.stats_by_author, &stats.authors), (r.stats_by_file, &stats.files)] {
                             out.push(div().font_weight(FontWeight::BOLD).child(title).into_any_element());
                             let top = list.first().map_or(1, |c| c.count.max(1)) as f32;
-                            let mut t = div().overflow_y_scrollbar().id(SharedString::from(title));
+                            // 按内容定高，到表格的 420px 上限时由它收缩出滚动条
+                            let mut t = div().h_auto().overflow_y_scrollbar().id(SharedString::from(title));
                             for (i, c) in list.iter().enumerate() {
                                 let w = c.count as f32 / top;
                                 t = t.child(
                                     row(i == 0)
-                                        .pr(px(16.))
+                                        .pr(px(20.))
                                         .relative()
                                         .min_h(px(28.))
                                         .child(div().absolute().left_0().top_0().bottom_0().w(relative(w)).bg(p.selection))
                                         .child(div().relative().flex_1().min_w_0().truncate().child(c.name.clone()))
-                                        .child(div().relative().child(crate::i18n::group(c.count as usize))),
+                                        .child(div().relative().flex_none().child(crate::i18n::group(c.count as usize))),
                                 );
                             }
                             out.push(table().flex().flex_col().flex_none().max_h(px(420.)).child(t).into_any_element());
@@ -706,7 +711,7 @@ impl Tools {
                 }
                 for (i, pat) in lfs.patterns.iter().enumerate() {
                     let pattern = pat.clone();
-                    list = list.child(row(i == 0).child(div().flex_1().child(pat.clone())).child(btn(SharedString::from(format!("untrack-{pat}"))).small().text(r.lfs_untrack).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.extra(Op::LfsUntrack { pattern: pattern.clone() }, cx).detach()))));
+                    list = list.child(row(i == 0).child(div().flex_1().min_w_0().truncate().child(pat.clone())).child(btn(SharedString::from(format!("untrack-{pat}"))).small().text(r.lfs_untrack).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.extra(Op::LfsUntrack { pattern: pattern.clone() }, cx).detach()))));
                 }
                 out.push(list.into_any_element());
                 let pattern_empty = self.pattern.read(cx).value().trim().is_empty();
@@ -716,7 +721,7 @@ impl Tools {
                         .flex_wrap()
                         .items_end()
                         .gap(px(8.))
-                        .child(div().flex_1().min_w(px(200.)).text_color(p.muted).child(r.lfs_pattern).child(Input::new(&self.pattern)))
+                        .child(div().flex_1().min_w(px(200.)).flex().flex_col().gap(px(4.)).text_color(p.muted).child(r.lfs_pattern).child(Input::new(&self.pattern)))
                         .child(btn("lfs-track").text(r.lfs_track).disabled(busy || pattern_empty).on_click(cx.listener(|this, _, window, cx| {
                             let pattern = this.pattern.read(cx).value().to_string();
                             let run = this.extra(Op::LfsTrack { pattern }, cx);
@@ -737,7 +742,7 @@ impl Tools {
                         .flex_wrap()
                         .items_end()
                         .gap(px(8.))
-                        .child(div().flex_1().min_w(px(200.)).text_color(p.muted).child(r.lfs_lock_path).child(Input::new(&self.lock_path)))
+                        .child(div().flex_1().min_w(px(200.)).flex().flex_col().gap(px(4.)).text_color(p.muted).child(r.lfs_lock_path).child(Input::new(&self.lock_path)))
                         .child(btn("lfs-lock").text(r.lfs_lock).disabled(busy || path_empty).on_click(cx.listener(|this, _, _, cx| {
                             let path = this.lock_path.read(cx).value().to_string();
                             this.extra(Op::LfsLock { path }, cx).detach();
@@ -767,9 +772,9 @@ fn prose(text: &str, cx: &App) -> AnyElement {
     div().max_w(px(72. * 8.)).text_color(p.muted).line_height(relative(LH_BODY)).child(text.to_owned()).into_any_element()
 }
 
-/// 命令输出：超过 320px 高时在框里滚动
+/// 命令输出：按内容定高，超过 320px 高时在框里滚动
 fn pre(id: &'static str, text: &str, p: &crate::theme::Palette) -> gpui::Div {
-    div().flex().flex_col().max_h(px(320.)).bg(p.surface).rounded(R_MD).overflow_hidden().text_size(FS_SM).child(div().overflow_y_scrollbar().id(id).px(px(16.)).py(px(12.)).child(text.to_owned()))
+    div().flex().flex_col().flex_none().max_h(px(320.)).bg(p.surface).rounded(R_MD).overflow_hidden().text_size(FS_SM).child(div().h_auto().overflow_y_scrollbar().id(id).px(px(16.)).py(px(12.)).child(text.to_owned()))
 }
 
 impl Render for Tools {
@@ -785,13 +790,15 @@ impl Render for Tools {
         for (i, (group, items)) in groups.into_iter().enumerate() {
             let mut row = div().flex().flex_wrap().items_center().gap(px(8.)).child(div().min_w(gpui::rems(4.)).text_size(FS_SM).text_color(p.muted).child(group));
             for (j, (section, text)) in items.into_iter().enumerate() {
-                row = row.child(btn(("tool", i * 10 + j)).text(text).on(self.section == section).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.choose(section, cx))));
+                // 只写名字，git 命令在悬停提示里：窄窗也排得下两行
+                row = row.child(btn(("tool", i * 10 + j)).text(text).no_cmd().tip(text).on(self.section == section).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.choose(section, cx))));
             }
             nav = nav.child(row);
         }
         // 页签在页面顶上不随内容滚动，底下一条线隔开；内容在自己的区域里滚动
         let head = div().flex_none().px(px(32.)).py(px(16.)).bg(p.surface).border_b_1().border_color(p.border).child(nav);
-        let mut page = div().id("toolbox").flex().flex_col().flex_1().min_h_0().overflow_y_scrollbar().px(px(32.)).py(px(24.)).gap(px(16.));
+        // 填满页签下面的高度；每个子页签各记各的滚动位置
+        let mut page = div().flex().flex_col().flex_1().overflow_y_scrollbar().id(("toolbox", self.section as usize)).px(px(32.)).py(px(24.)).gap(px(16.));
         if !self.error.is_empty() {
             page = page.child(div().text_color(p.red).child(self.error.clone()));
         }

@@ -89,7 +89,7 @@ fn nav_button(id: &'static str, icn: Icon, text: &str, on: bool, pill: Option<(u
         .when(on, |s| s.bg(p.selection).font_weight(FontWeight::BOLD).child(rail(p)))
         .when(!on, |s| s.hover(|s| s.bg(p.hover).text_color(p.text)))
         .child(icon(icn, px(16.), fg))
-        .child(div().flex_1().min_w_0().truncate().child(label(text, true)))
+        .child(div().flex_1().min_w_0().child(label(text, true)))
         .when_some(pill, |s, (n, quiet)| s.child(div().flex_none().px(px(5.)).rounded(R_SM).bg(p.raised).text_color(if quiet { p.muted } else { p.text }).text_size(FS_SM).font_weight(FontWeight::NORMAL).child(n.to_string())))
 }
 
@@ -288,12 +288,13 @@ fn render_row(this: &mut RepoView, row: &Row, upstream: Option<&str>, elsewhere:
             let on = this.sidebar.selected == r.name;
             let row_id: SharedString = format!("ref-{}", r.name).into();
             let mut el = item(row_id.clone(), on, head)
-                .when(head, |s| s.child(div().w(px(16.)).ml(px(ICON_X - TEXT_X)).flex().justify_center().text_color(p.accent).child("✓")))
+                .when(head, |s| s.child(div().flex_none().w(px(16.)).ml(px(ICON_X - TEXT_X)).flex().justify_center().text_color(p.accent).child("✓")))
                 .child(div().min_w_0().truncate().child(r.label.clone()));
             if head {
                 if let Some(up) = upstream {
                     let tip = (t.branch_list.upstream)(up);
-                    el = el.child(div().id("upstream").flex_shrink(1.).min_w_0().truncate().text_size(FS_SM).text_color(p.muted).font_weight(FontWeight::NORMAL).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)).child(format!("→ {up}")));
+                    // 窄的时候先缩上游名，分支名留着
+                    el = el.child(div().id("upstream").flex_shrink(4.).min_w_0().truncate().text_size(FS_SM).text_color(p.muted).font_weight(FontWeight::NORMAL).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)).child(format!("→ {up}")));
                 }
             }
             if elsewhere.contains(&r.name) {

@@ -27,7 +27,7 @@ pub fn render(this: &mut RepoView, cx: &mut Context<RepoView>) -> impl IntoEleme
     let t = t(cx);
     // 列：文件夹、分支、改动、同步、最后活动、操作。固定宽度的列，其余按比例分剩下的宽度，不窄于最小宽度
     let widths = [1.3, 1.0, 0.0, 0.0, 1.4, 0.0];
-    let fixed = [None, None, Some(136.), Some(160.), None, Some(168.)];
+    let fixed = [None, None, Some(136.), Some(160.), None, Some(184.)];
     let mins = [160., 120., 0., 0., 160., 0.];
     let cols = |cells: [gpui::AnyElement; 6]| {
         div().flex().items_center().gap(px(16.)).children(cells.into_iter().enumerate().map(move |(i, c)| {

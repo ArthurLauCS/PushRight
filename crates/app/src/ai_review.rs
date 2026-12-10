@@ -36,6 +36,8 @@ use std::sync::{Arc, Mutex};
 
 /// 禅模式下 AI 审查栏最宽这么多，多出来的宽度给 diff
 const ZEN_PANEL_MAX: f32 = 560.;
+/// 中间 diff 栏至少留这么宽：文件名加一整排工具按钮排得下一行，最小窗口里三栏的标题栏也一样高
+const DIFF_MIN: f32 = 460.;
 
 /// 所有仓库共用的设置，存 settings.json 的 aiReview
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -597,7 +599,8 @@ impl AiReview {
         }
         let target = {
             let (r, value) = (repo.clone(), scope.target.clone());
-            cx.new(|cx| RevisionPicker::new(r, "", &value, window, cx))
+            // 放在顶栏里用小号，切到「分支已提交」时顶栏不变高
+            cx.new(|cx| RevisionPicker::new(r, "", &value, window, cx).compact())
         };
         let diff = cx.new(DiffView::new);
         let view: AnyView = cx.entity().into();
@@ -1490,11 +1493,14 @@ impl AiReview {
         let hits = self.files.iter().filter(|f| rules.matches(&f.path)).count();
         // 规则全写错（手改 settings.json）时开关也停用：下面的红字说要去改规则，不提示「先填写」
         let tip = if empty && bad == 0 { a.ignore_no_rules } else { a.ignore_toggle_tip };
+        // 栏窄时命中数换到下一行
         let toggle = div()
             .id("ai-ignore")
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .gap_x(px(8.))
+            .gap_y(px(2.))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
             .child(Checkbox::new("ai-ignore-box").checked(on && !empty).disabled(empty || self.run.is_some()).label(a.ignore_toggle).on_click(cx.listener(|_, v: &bool, _, cx| {
                 let p = Prefs { skip_ignored: *v, ..prefs(cx) };
@@ -1536,21 +1542,21 @@ impl AiReview {
         if active && self.diff.read(cx).has_frame() {
             head = head.child(div().flex().flex_none().items_center().gap(px(4.)).font_weight(FontWeight::BOLD).text_color(p.accent).child(dot(p.accent, true)).child(a.framed));
         }
-        if !live {
-            head = head.child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(path.to_owned()));
-        }
-        head = head.child(div().flex_1());
+        // 历史里的卡片写出路径，占满这一行剩下的地方；当前范围的卡片用空白把勾选框推到右边
+        head = if live { head.child(div().flex_1()) } else { head.child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(path.to_owned())) };
         if live && analysis.is_some() {
             let (f1, f2) = (fp.clone(), fp.clone());
             let reviewed = mark.status == MarkStatus::Reviewed;
             let recheck = mark.status == MarkStatus::Recheck;
-            // 两个勾选框放一组：栏窄时一起换到下一行，不拆开
+            // 两个勾选框放一组：栏窄时一起换到下一行，不拆开；点它们不算点卡片（不去 diff 里框选）
             head = head.child(
                 div()
+                    .id("ai-marks")
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(12.))
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(Checkbox::new(SharedString::from(format!("ai-reviewed-{fp}"))).checked(reviewed).label(a.reviewed).on_click(cx.listener(move |this, v: &bool, _, cx| this.set_mark(f1.clone(), if *v { MarkStatus::Reviewed } else { MarkStatus::None }, cx))))
                     .child(Checkbox::new(SharedString::from(format!("ai-recheck-{fp}"))).checked(recheck).label(a.recheck).on_click(cx.listener(move |this, v: &bool, _, cx| this.set_mark(f2.clone(), if *v { MarkStatus::Recheck } else { MarkStatus::None }, cx)))),
             );
@@ -1574,7 +1580,8 @@ impl AiReview {
         }
         if live && (mark.status == MarkStatus::Recheck || !mark.note.is_empty()) {
             let input = self.note_input(&fp, window, cx);
-            body = body.child(Input::new(&input).small().text_size(FS_SM));
+            // 点进备注框打字不算点卡片
+            body = body.child(div().id("ai-note").on_click(|_, _, cx| cx.stop_propagation()).child(Input::new(&input).small().text_size(FS_SM)));
         }
         if !live {
             // 历史里看不到 diff：放几行改动当上下文
@@ -1747,7 +1754,7 @@ impl AiReview {
                         .flex()
                         .gap(px(8.))
                         .text_size(FS_SM)
-                        .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(color, !f.fixed)).child(div().text_color(color).child(word)))
+                        .child(div().flex().flex_none().items_center().gap(px(4.)).h(px(18.)).child(dot(color, !f.fixed)).child(div().text_color(ink).child(word)))
                         .child(div().flex_1().min_w_0().child(rich(&text, ink, &p))),
                 );
             }
@@ -2180,7 +2187,8 @@ impl AiReview {
         let file_label = if blocks > 0 { (a.tab_file_count)(blocks) } else { a.tab_file.to_owned() };
         let review_label = self.review.as_ref().map_or_else(|| a.tab_review.to_owned(), |r| (a.tab_review_count)(r.findings.len()));
         for (i, (label, which)) in [(file_label, Tab::File), (review_label, Tab::Review)].into_iter().enumerate() {
-            tabs = tabs.child(btn(("ai-tab", i)).small().text(label).on(tab == which).on_click(cx.listener(move |this, _, _, cx| {
+            // 栏窄时页签文字缩成省略号，运行中的「停止」始终留在栏里
+            tabs = tabs.child(btn(("ai-tab", i)).small().shrink().text(label).on(tab == which).on_click(cx.listener(move |this, _, _, cx| {
                 // 换页签从顶上看起，不沿用另一页滚到的位置
                 if this.tab != which {
                     this.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -2200,7 +2208,8 @@ impl AiReview {
         }
         let mut content: Vec<AnyElement> = Vec::new();
         if !self.message.is_empty() {
-            content.push(div().px(px(12.)).py(px(8.)).text_size(FS_SM).text_color(p.text).bg(alpha(p.hover, 0.6)).child(self.message.clone()).into_any_element());
+            // 和卡片一样左右缩进，右边不压在滚动条下
+            content.push(div().mx(px(12.)).mb(px(10.)).px(px(12.)).py(px(8.)).rounded(R_MD).text_size(FS_SM).text_color(p.text).bg(alpha(p.hover, 0.6)).child(self.message.clone()).into_any_element());
         }
         let (items, card) = match tab {
             Tab::File => self.render_file_tab(window, cx),
@@ -2229,12 +2238,13 @@ impl Render for AiReview {
         let p = palette(cx).clone();
         let l = layout(cx);
         let zen = diff_view::zen(cx).is_some();
-        // 三栏按可用宽度收：文件树最多三成；AI 栏最多四成五、给 diff 至少留 240，禅模式下另有阅读宽度上限。
+        // 三栏按可用宽度收：文件树最多三成；AI 栏最多四成五；两边都给 diff 留出 DIFF_MIN，禅模式下 AI 栏另有阅读宽度上限。
         // 显示用的上限同时交给分隔条，拖动不会出现死区
         let total = if zen { f32::from(window.viewport_size().width) } else { layout::area(cx).w };
-        let files_max = 560f32.min(total * 0.3).max(160.);
+        let panel_room = if self.show_panel { 260. } else { 0. };
+        let files_max = 560f32.min(total * 0.3).min(total - panel_room - DIFF_MIN).max(160.);
         let files_w = if self.show_files { l.ai_files.min(files_max).max(160.) } else { 0. };
-        let mut panel_max = 720f32.min(total * 0.45).min(total - files_w - 240.);
+        let mut panel_max = 720f32.min(total * 0.45).min(total - files_w - DIFF_MIN);
         if zen {
             panel_max = panel_max.min(ZEN_PANEL_MAX);
         }

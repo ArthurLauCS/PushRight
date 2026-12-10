@@ -1,7 +1,7 @@
 //! 每个操作的白话说明（文案在 i18n）和操作前后的示意图。菜单提示、确认对话框、「操作说明」页都从这里取。
 
 use crate::i18n::{t, Explain};
-use crate::theme::{alpha, palette, Palette, FS_LG, FS_MD, FS_SM, LH_BODY, R_MD};
+use crate::theme::{alpha, palette, Palette, FS_LG, FS_MD, FS_SM, LH_BODY, R_MD, R_SM};
 use gpui::prelude::*;
 use gpui::{canvas, div, point, px, App, Bounds, FontWeight, Hsla, PathBuilder, Pixels, Point};
 
@@ -95,9 +95,9 @@ const TOP: f32 = 60.;
 const R: f32 = 9.;
 const PILL_H: f32 = 18.;
 
-/// 标签药丸的宽度：汉字按两个字符算
+/// 标签药丸的宽度：Maple Mono CN 12px 每个西文字符 7.2px（0.6em），汉字占两个字符宽
 fn pill_w(text: &str) -> f32 {
-    text.chars().map(|c| if (c as u32) > 255 { 11. } else { 6.2 }).sum::<f32>() + 14.
+    text.chars().map(|c| if (c as u32) > 255 { 14.4 } else { 7.2 }).sum::<f32>() + 14.
 }
 
 fn lane(p: &Palette, color: usize) -> Hsla {
@@ -199,17 +199,20 @@ fn panel(title: &str, graph: Graph, width: f32, height: f32, p: &Palette) -> imp
     for (l, cx, cy, _) in pills {
         let c = lane(p, l.color);
         let w = pill_w(&l.text);
+        // 居中在节点上方；靠近图边时往里挪，整个药丸留在图框里
+        let left = (cx - w / 2.).min(width - w).max(0.);
         figure = figure.child(
             div()
                 .absolute()
-                .left(px(cx - w / 2.))
+                .left(px(left))
                 .top(px(cy - PILL_H / 2.))
                 .w(px(w))
                 .h(px(PILL_H))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .whitespace_nowrap()
+                .rounded(R_SM)
                 .border_1()
                 .border_color(alpha(c, if l.here { 1. } else { 0.5 }))
                 .bg(alpha(c, if l.here { 1. } else { 0.14 }))
